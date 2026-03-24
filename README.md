@@ -21,3 +21,10 @@ All of our documentation is hosted at [puffer.ai](https://puffer.ai "PufferLib D
    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=pufferai/pufferlib&type=Date" />
  </picture>
 </a>
+
+## (Eric's Notes) Running the project:
+- create a uv venv
+- `uv pip install -e .` (one-time)
+- source the venv before running build.sh (important)
+- `./local/build.sh (env_name)` ex: `./local/build.sh breakout`
+- `puffer train (env_name)` (can cut out the `uv run` part if already sourced venv)
