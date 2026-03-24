@@ -149,16 +149,16 @@ void add_log(Breakout* env) {
 }
 
 void compute_observations(Breakout* env) {
-    env->observations[0] = env->paddle_x / env->width;
-    env->observations[1] = env->paddle_y / env->height;
-    env->observations[2] = env->ball_x / env->width;
-    env->observations[3] = env->ball_y / env->height;
-    env->observations[4] = env->ball_vx / 512.0f;
-    env->observations[5] = env->ball_vy / 512.0f;
-    env->observations[6] = env->balls_fired / 5.0f;
-    env->observations[7] = env->score / 864.0f;
-    env->observations[8] = env->num_balls / 5.0f;
-    env->observations[9] = env->paddle_width / (2.0f * HALF_PADDLE_WIDTH);
+    env->observations[0] = 0* env->paddle_x / env->width;
+    env->observations[1] = 0* env->paddle_y / env->height;
+    env->observations[2] = 0* env->ball_x / env->width;
+    env->observations[3] = 0* env->ball_y / env->height;
+    env->observations[4] = 0* env->ball_vx / 512.0f;
+    env->observations[5] = 0* env->ball_vy / 512.0f;
+    env->observations[6] = 0* env->balls_fired / 5.0f;
+    env->observations[7] = 0* env->score / 864.0f;
+    env->observations[8] = 0* env->num_balls / 5.0f;
+    env->observations[9] = 0* env->paddle_width / (2.0f * HALF_PADDLE_WIDTH);
     memcpy(env->observations + 10, env->brick_states, sizeof(float) * env->num_bricks);
 }
 

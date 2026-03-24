@@ -446,7 +446,7 @@ def load_config(env_name):
             p.read([puffer_default_config, path])
             if env_name in p['base']['env_name'].split(): break
         else:
-            raise ValueError('No config for env_name {}'.format(env_name))
+            raise ValueError(f'No config for env_name {env_name} (checking base.env_name field for all files matching {puffer_config_dir})')
 
     for section in p.sections():
         for key in p[section]:
