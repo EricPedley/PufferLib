@@ -1,4 +1,6 @@
+#define DR_HAS_RENDER
 #include "drone_race.h"
+#include "render.h"
 
 #define OBS_SIZE 20
 #define NUM_ATNS 4
@@ -20,6 +22,7 @@ void my_init(Env *env, Dict *kwargs) {
 }
 
 void my_log(Log *log, Dict *out) {
+    dict_set(out, "score", log->gates_passed);
     dict_set(out, "episode_return", log->episode_return);
     dict_set(out, "episode_length", log->episode_length);
     dict_set(out, "gates_passed", log->gates_passed);
