@@ -479,6 +479,7 @@ def load_config(env_name):
 
     args['env_name'] = env_name
     args['train']['use_rnn'] = args['rnn_name'] is not None
+    args['train']['horizon'] = 1
     return dict(args)
 
 def main():
