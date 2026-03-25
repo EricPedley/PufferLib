@@ -315,29 +315,11 @@ static void init(DroneRaceEnv *env) {
 
 static void physics_step(DroneRaceEnv *env, float actions_0_1[4]) {
     // 1. Motor delay (asymmetric rising/falling)
-    float prev_rotor_speeds[4] = {env->rotor_speeds[0], env->rotor_speeds[1], env->rotor_speeds[2], env->rotor_speeds[3]};
     for (int i = 0; i < 4; i++) {
         float diff = actions_0_1[i] - env->rotor_speeds[i];
         float delay_const = (diff > 0) ? DELAY_RISING_INV : DELAY_FALLING_INV;
         env->rotor_speeds[i] += diff * delay_const * env->dt;
     }
-
-    /*
-    for (int i = 0; i < 4; i++) {
-        if (env->rotor_speeds[i] != env->rotor_speeds[i]) {
-            printf("NaN rotor_speeds[%d] after motor delay!\n", i);
-            printf("  prev_rotor_speeds=(%.6f, %.6f, %.6f, %.6f)\n",
-                   prev_rotor_speeds[0], prev_rotor_speeds[1], prev_rotor_speeds[2], prev_rotor_speeds[3]);
-            printf("  actions_0_1=      (%.6f, %.6f, %.6f, %.6f)\n",
-                   actions_0_1[0], actions_0_1[1], actions_0_1[2], actions_0_1[3]);
-            printf("  dt=%.6f\n", env->dt);
-            printf("  velocity=    (%.6f, %.6f, %.6f)\n", env->velocity.x, env->velocity.y, env->velocity.z);
-            printf("  quaternion=  (%.6f, %.6f, %.6f, %.6f)\n", env->quaternion.w, env->quaternion.x, env->quaternion.y, env->quaternion.z);
-            printf("  ang_vel=     (%.6f, %.6f, %.6f)\n", env->angular_velocity.x, env->angular_velocity.y, env->angular_velocity.z);
-            __builtin_trap();
-        }
-    }
-    */
 
     // 2. Thrust per rotor (quadratic polynomial)
     float thrust_mag[4];
@@ -374,26 +356,6 @@ static void physics_step(DroneRaceEnv *env, float actions_0_1[4]) {
 
     // 6. Integrate velocity and position (Euler)
     env->velocity = add3(env->velocity, scalmul3(linear_acc, env->dt));
-
-    if (env->velocity.x != env->velocity.x ||
-        env->velocity.y != env->velocity.y ||
-        env->velocity.z != env->velocity.z) {
-        printf("NaN velocity after integration!\n");
-        printf("  pre-step velocity= (%.6f, %.6f, %.6f)\n",
-               env->velocity.x - linear_acc.x*env->dt,
-               env->velocity.y - linear_acc.y*env->dt,
-               env->velocity.z - linear_acc.z*env->dt);
-        printf("  linear_acc=  (%.6f, %.6f, %.6f)\n", linear_acc.x, linear_acc.y, linear_acc.z);
-        printf("  thrust_world=(%.6f, %.6f, %.6f)\n", thrust_world.x, thrust_world.y, thrust_world.z);
-        printf("  thrust_body= (%.6f, %.6f, %.6f)\n", total_thrust_body.x, total_thrust_body.y, total_thrust_body.z);
-        printf("  thrust_mag=  (%.6f, %.6f, %.6f, %.6f)\n", thrust_mag[0], thrust_mag[1], thrust_mag[2], thrust_mag[3]);
-        printf("  rotor_speeds=(%.6f, %.6f, %.6f, %.6f)\n", env->rotor_speeds[0], env->rotor_speeds[1], env->rotor_speeds[2], env->rotor_speeds[3]);
-        printf("  actions_0_1= (%.6f, %.6f, %.6f, %.6f)\n", actions_0_1[0], actions_0_1[1], actions_0_1[2], actions_0_1[3]);
-        printf("  quaternion=  (%.6f, %.6f, %.6f, %.6f)\n", env->quaternion.w, env->quaternion.x, env->quaternion.y, env->quaternion.z);
-        printf("  dt=%.6f\n", env->dt);
-        __builtin_trap();
-    }
-
     env->position = add3(env->position, scalmul3(env->velocity, env->dt));
 
     // 7. Angular dynamics
@@ -478,20 +440,6 @@ static void compute_observations(DroneRaceEnv *env) {
         env->observations[idx++] = env->gate_pos_rel[ni][1];
         env->observations[idx++] = env->gate_pos_rel[ni][2];
         env->observations[idx++] = env->gate_yaw_rel[ni];
-    }
-
-    for (int i = 0; i < idx; i++) {
-        if (env->observations[i] != env->observations[i]) {
-            printf("NaN observation[%d]!\n", i);
-            printf("  position=   (%.6f, %.6f, %.6f)\n", env->position.x, env->position.y, env->position.z);
-            printf("  velocity=   (%.6f, %.6f, %.6f)\n", env->velocity.x, env->velocity.y, env->velocity.z);
-            printf("  ang_vel=    (%.6f, %.6f, %.6f)\n", env->angular_velocity.x, env->angular_velocity.y, env->angular_velocity.z);
-            printf("  quaternion= (%.6f, %.6f, %.6f, %.6f)\n", env->quaternion.w, env->quaternion.x, env->quaternion.y, env->quaternion.z);
-            printf("  rotor_speeds=(%.6f, %.6f, %.6f, %.6f)\n", env->rotor_speeds[0], env->rotor_speeds[1], env->rotor_speeds[2], env->rotor_speeds[3]);
-            printf("  target_gate=%d  gate_pos=(%.6f, %.6f, %.6f)  gate_yaw=%.6f\n",
-                   gi, env->gate_positions[gi][0], env->gate_positions[gi][1], env->gate_positions[gi][2], env->gate_yaws[gi]);
-            __builtin_trap();
-        }
     }
 }
 
@@ -613,21 +561,6 @@ void c_step(DroneRaceEnv *env) {
     for (int i = 0; i < 4; i++) {
         float a = clampf(env->actions[i], -1.0f, 1.0f);
         actions_0_1[i] = DR_MAX_RPM * (a + 1.0f) / 2.0f;
-    }
-
-    for (int i = 0; i < 4; i++) {
-        if (actions_0_1[i] != actions_0_1[i]) {
-            printf("NaN actions_0_1[%d]!\n", i);
-            printf("  env->actions=(%.6f, %.6f, %.6f, %.6f)\n",
-                   env->actions[0], env->actions[1], env->actions[2], env->actions[3]);
-
-            printf("  position=   (%.6f, %.6f, %.6f)\n", env->position.x, env->position.y, env->position.z);
-            printf("  velocity=   (%.6f, %.6f, %.6f)\n", env->velocity.x, env->velocity.y, env->velocity.z);
-            printf("  ang_vel=    (%.6f, %.6f, %.6f)\n", env->angular_velocity.x, env->angular_velocity.y, env->angular_velocity.z);
-            printf("  quaternion= (%.6f, %.6f, %.6f, %.6f)\n", env->quaternion.w, env->quaternion.x, env->quaternion.y, env->quaternion.z);
-            printf("  rotor_speeds=(%.6f, %.6f, %.6f, %.6f)\n", env->rotor_speeds[0], env->rotor_speeds[1], env->rotor_speeds[2], env->rotor_speeds[3]);
-            __builtin_trap();
-        }
     }
 
     env->prev_position = env->position;
