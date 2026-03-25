@@ -19,12 +19,26 @@ from copy import deepcopy
 
 import numpy as np
 
+import enum
+
 import torch
 import pufferlib
 try:
     from pufferlib import _C
 except ImportError:
     raise ImportError('Failed to import PufferLib C++ backend. If you have non-default PyTorch, try installing with --no-build-isolation')
+
+class Backend(enum.Enum):
+    C = 'C'
+    TORCH = 'torch'
+
+def _resolve_backend(backend):
+    if isinstance(backend, Backend):
+        if backend == Backend.C:
+            return _C
+        from pufferlib.torch_pufferl import PuffeRL
+        return PuffeRL
+    return backend  # already a module/class (legacy call sites)
 
 import rich
 import rich.traceback
@@ -167,7 +181,8 @@ def validate_config(args):
     assert minibatch_size <= horizon * total_agents, \
         f'minibatch_size {minibatch_size} > total_agents {total_agents} * horizon {horizon}'
 
-def _train_worker(args, backend=_C):
+def _train_worker(args, backend=Backend.C):
+    backend = _resolve_backend(backend)
     pufferl = backend.create_pufferl(args)
     args.pop('nccl_id', None)
     while pufferl.global_step < args['train']['total_timesteps']:
@@ -176,8 +191,9 @@ def _train_worker(args, backend=_C):
 
     backend.close(pufferl)
 
-def _train(env_name, args, backend=_C, sweep_obj=None, result_queue=None, verbose=False):
+def _train(env_name, args, backend=Backend.C, sweep_obj=None, result_queue=None, verbose=False):
     '''Single-GPU training worker. Process target for both DDP ranks and sweep trials.'''
+    backend = _resolve_backend(backend)
     rank = args['rank']
     run_id = str(int(1000*time.time()))
     if args['wandb']:
@@ -302,7 +318,7 @@ def _train(env_name, args, backend=_C, sweep_obj=None, result_queue=None, verbos
     if result_queue is not None:
         result_queue.put((args['gpu_id'], metrics['env/score'], metrics['uptime'], metrics['agent_steps']))
 
-def train(env_name, args=None, gpus=None, backend=_C, **kwargs):
+def train(env_name, args=None, gpus=None, backend=Backend.C, **kwargs):
     args = args or load_config(env_name)
     validate_config(args)
 
@@ -326,7 +342,7 @@ def train(env_name, args=None, gpus=None, backend=_C, **kwargs):
             ctx.Process(target=_train, args=(env_name, worker_args),
                 kwargs={**kwargs, 'backend': backend}).start()
 
-def sweep(env_name, args=None, pareto=False, backend=_C):
+def sweep(env_name, args=None, pareto=False, backend=Backend.C):
     '''Train entry point. Handles single-GPU, multi-GPU DDP, and sweeps.'''
     args = args or load_config(env_name)
     exp_gpus = args['train']['gpus']
@@ -479,7 +495,6 @@ def load_config(env_name):
 
     args['env_name'] = env_name
     args['train']['use_rnn'] = args['rnn_name'] is not None
-    args['train']['horizon'] = 1
     return dict(args)
 
 def main():
@@ -491,10 +506,7 @@ def main():
     env_name = sys.argv.pop(1)
     args = load_config(env_name)
 
-    backend = _C
-    if args.get('slowly'):
-        from pufferlib.torch_pufferl import PuffeRL
-        backend = PuffeRL
+    backend = Backend.TORCH if args.get('slowly') else Backend.C
 
     if 'train' in mode:
         train(env_name=env_name, args=args, backend=backend)
