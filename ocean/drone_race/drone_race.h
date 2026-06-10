@@ -185,25 +185,27 @@ static const float HARD_GATE_YAW[NUM_HARD_GATES] = {
 static const float HARD_START[3] = {-12.5f, 3.0f, 0.0f};
 
 // Anduril track01: 6 gates datamined from DCL FlightSim
-// (pypilot/anduril_track01_gates.csv, cm + yaw_deg, z-down). Converted to a
-// local z-up frame: origin at gate 0 (x,y), ground clearance so gate 0 sits
-// at z=2.0 m; x'=x-528.9, y'=-(y-98.4), z'=-(z-77.8)+2.0. Travel direction is
-// -x, so all gate yaws are pi.
+// (pypilot/anduril_track01_gates.csv: gate_idx, cm, yaw_deg; Unreal frame =
+// left-handed z-up cm). Converted: /100, y negated for right-handedness.
+// The CSV lists gates in reverse race order: the drone spawns at the world
+// origin (verified via LOCAL_POSITION_NED) and the sim's race status targets
+// the nearest gate (CSV idx 5) first. Pass direction is +x (gate yaw 0).
 #define NUM_ANDURIL_GATES 6
 static const float ANDURIL_GATE_POS[NUM_ANDURIL_GATES][3] = {
-    {   0.00f,  0.00f,  2.00f},
-    { -23.60f,  2.10f,  7.10f},
-    { -51.30f, -1.60f, 15.70f},
-    { -88.20f,  4.70f, 26.60f},
-    {-112.20f,  0.40f, 27.39f},
-    {-135.90f,  4.00f, 28.00f},
+    {393.00f,  -94.40f, 51.80f},
+    {416.70f,  -98.00f, 52.41f},
+    {440.70f,  -93.70f, 53.20f},
+    {477.60f, -100.00f, 64.10f},
+    {505.30f,  -96.30f, 72.70f},
+    {528.90f,  -98.40f, 77.80f},
 };
 
 static const float ANDURIL_GATE_YAW[NUM_ANDURIL_GATES] = {
-    (float)M_PI, (float)M_PI, (float)M_PI, (float)M_PI, (float)M_PI, (float)M_PI,
+    0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
 };
 
-static const float ANDURIL_START[3] = {3.0f, 0.0f, 2.0f};
+// Drone spawn: world origin (slightly above ground)
+static const float ANDURIL_START[3] = {0.0f, 0.0f, 1.0f};
 
 // ============================================================================
 // Logging
@@ -592,9 +594,9 @@ void c_step(DroneRaceEnv *env) {
 
     // Termination conditions
     bool ground_collision = env->position.z < 0.0f;
-    bool oob = env->position.x > 25.0f || env->position.x < -160.0f ||
-               fabsf(env->position.y) > 30.0f ||
-               env->position.z > 45.0f ||
+    bool oob = env->position.x < -20.0f || env->position.x > 580.0f ||
+               env->position.y < -130.0f || env->position.y > 30.0f ||
+               env->position.z > 110.0f ||
                fabsf(env->angular_velocity.x) > 1000.0f ||
                fabsf(env->angular_velocity.y) > 1000.0f ||
                fabsf(env->angular_velocity.z) > 1000.0f;
