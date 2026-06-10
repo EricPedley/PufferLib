@@ -376,7 +376,7 @@ def sweep(env_name, args=None, pareto=False, backend=Backend.C):
             else:
                 completed += 1
 
-            for s, c, t in zip(scores, costs, timesteps):
+            for s, c, t in zip(scores, costs, timesteps): # NoneType is not iterable here, probably because this isn't inside the else block above.
                 done_args['train']['total_timesteps'] = t
                 sweep_obj.observe(done_args, s, c, is_failure=False)
 
