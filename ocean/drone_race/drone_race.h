@@ -77,38 +77,38 @@ static inline Vec3 quat_rotate(Quat q, Vec3 v) {
 // Physics constants (from my_quad_parameters.json)
 // ============================================================================
 
-#define MASS 0.036f
-#define IXX 9.943932156103348e-06f
-#define IYY 9.49933927091301e-06f
-#define IZZ 1.7498944284314723e-05f
+#define MASS 0.8f
+#define IXX 9.302855870049069e-05f
+#define IYY 1.0631070332963809e-04f
+#define IZZ 1.794053358271159e-04f
 #define IXX_INV (1.0f / IXX)
 #define IYY_INV (1.0f / IYY)
 #define IZZ_INV (1.0f / IZZ)
-#define DR_MAX_RPM 21679.0f
+#define DR_MAX_RPM 23317.0f
 #define DR_GRAVITY 9.81f
 
 // Thrust polynomial: T = c0 + c1*w + c2*w^2 (per rotor, all identical)
-#define THRUST_C0 0.00275119581450187f
-#define THRUST_C1 1.6990388732020852e-06f
-#define THRUST_C2 1.8169389754292802e-10f
+#define THRUST_C0 0.0f
+#define THRUST_C1 0.0f
+#define THRUST_C2 6.8570843815422226e-09f
 
 // Rotor torque constant (all 4 identical)
-#define TORQUE_CONSTANT 0.00420896021684281f
+#define TORQUE_CONSTANT 0.0026277931580438244f
 
 // Torque direction z-signs per rotor
 static const float TORQUE_DIR_Z[4] = {1.0f, -1.0f, -1.0f, 1.0f};
 
 // Rotor positions in body frame
 static const float ROTOR_POS[4][3] = {
-    {-0.028f, -0.028f, 0.0f},
-    { 0.028f, -0.028f, 0.0f},
-    {-0.028f,  0.028f, 0.0f},
-    { 0.028f,  0.028f, 0.0f},
+    {-0.07778174593052023f, -0.07778174593052023f, 0.0f},
+    { 0.07778174593052023f, -0.07778174593052023f, 0.0f},
+    {-0.07778174593052023f,  0.07778174593052023f, 0.0f},
+    { 0.07778174593052023f,  0.07778174593052023f, 0.0f},
 };
 
 // Motor delay constants (stored as 1/delay for multiplication)
-#define DELAY_RISING_INV  (1.0f / 0.08337630320489432f)
-#define DELAY_FALLING_INV (1.0f / 0.2842138516483706f)
+#define DELAY_RISING_INV  (1.0f / 0.07730277168264207f)
+#define DELAY_FALLING_INV (1.0f / 0.06799660081172451f)
 
 // ============================================================================
 // Gate track data (z-negated from Python z-down to z-up)
@@ -183,6 +183,27 @@ static const float HARD_GATE_YAW[NUM_HARD_GATES] = {
 };
 
 static const float HARD_START[3] = {-12.5f, 3.0f, 0.0f};
+
+// Anduril track01: 6 gates datamined from DCL FlightSim
+// (pypilot/anduril_track01_gates.csv, cm + yaw_deg, z-down). Converted to a
+// local z-up frame: origin at gate 0 (x,y), ground clearance so gate 0 sits
+// at z=2.0 m; x'=x-528.9, y'=-(y-98.4), z'=-(z-77.8)+2.0. Travel direction is
+// -x, so all gate yaws are pi.
+#define NUM_ANDURIL_GATES 6
+static const float ANDURIL_GATE_POS[NUM_ANDURIL_GATES][3] = {
+    {   0.00f,  0.00f,  2.00f},
+    { -23.60f,  2.10f,  7.10f},
+    { -51.30f, -1.60f, 15.70f},
+    { -88.20f,  4.70f, 26.60f},
+    {-112.20f,  0.40f, 27.39f},
+    {-135.90f,  4.00f, 28.00f},
+};
+
+static const float ANDURIL_GATE_YAW[NUM_ANDURIL_GATES] = {
+    (float)M_PI, (float)M_PI, (float)M_PI, (float)M_PI, (float)M_PI, (float)M_PI,
+};
+
+static const float ANDURIL_START[3] = {3.0f, 0.0f, 2.0f};
 
 // ============================================================================
 // Logging
@@ -293,12 +314,12 @@ static void precompute_relative_gates(DroneRaceEnv *env) {
 
 static void init(DroneRaceEnv *env) {
     // Default to easy track
-    env->gate_positions = EASY_GATE_POS;
-    env->gate_yaws = EASY_GATE_YAW;
-    env->num_gates = NUM_EASY_GATES;
-    env->start_position[0] = EASY_START[0];
-    env->start_position[1] = EASY_START[1];
-    env->start_position[2] = EASY_START[2];
+    env->gate_positions = ANDURIL_GATE_POS;
+    env->gate_yaws = ANDURIL_GATE_YAW;
+    env->num_gates = NUM_ANDURIL_GATES;
+    env->start_position[0] = ANDURIL_START[0];
+    env->start_position[1] = ANDURIL_START[1];
+    env->start_position[2] = ANDURIL_START[2];
 
     env->gate_pos_rel = (float (*)[3])calloc(env->num_gates, sizeof(float[3]));
     env->gate_yaw_rel = (float *)calloc(env->num_gates, sizeof(float));
@@ -571,9 +592,9 @@ void c_step(DroneRaceEnv *env) {
 
     // Termination conditions
     bool ground_collision = env->position.z < 0.0f;
-    bool oob = fabsf(env->position.x) > 50.0f ||
-               fabsf(env->position.y) > 50.0f ||
-               env->position.z > 7.5f ||
+    bool oob = env->position.x > 25.0f || env->position.x < -160.0f ||
+               fabsf(env->position.y) > 30.0f ||
+               env->position.z > 45.0f ||
                fabsf(env->angular_velocity.x) > 1000.0f ||
                fabsf(env->angular_velocity.y) > 1000.0f ||
                fabsf(env->angular_velocity.z) > 1000.0f;
