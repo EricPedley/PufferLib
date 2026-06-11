@@ -539,7 +539,14 @@ static void reset_agent(DroneRaceEnv *env) {
     env->cumulative_reward = 0.0f;
     memset(env->rotor_speeds, 0, sizeof(env->rotor_speeds));
 
-    if (env->initialize_at_random_gates) {
+    // 30% of resets start from the podium like the real race: stationary,
+    // tilted on the angled start pad (~18 deg measured in the DCL sim),
+    // facing the travel direction. Remaining resets init just before a
+    // random gate as before.
+    bool pad_start = env->initialize_at_random_gates
+        && (rand_r(&env->rng) % 100) < 30;
+    float init_yaw, init_pitch;
+    if (env->initialize_at_random_gates && !pad_start) {
         int gi = rand_r(&env->rng) % env->num_gates;
         env->target_gate_idx = gi;
         float cy = cosf(env->gate_yaws[gi]);
@@ -548,19 +555,29 @@ static void reset_agent(DroneRaceEnv *env) {
         env->position.x = env->gate_positions[gi][0] - cy;
         env->position.y = env->gate_positions[gi][1] - sy;
         env->position.z = env->gate_positions[gi][2];
+        init_yaw = env->gate_yaws[gi] + rndf_range(&env->rng, -0.5f, 0.5f);
+        init_pitch = rndf_range(&env->rng, -0.15f, 0.15f);
+        env->velocity.x = rndf_range(&env->rng, -0.5f, 0.5f);
+        env->velocity.y = rndf_range(&env->rng, -0.5f, 0.5f);
+        env->velocity.z = rndf_range(&env->rng, -0.5f, 0.5f);
     } else {
         env->target_gate_idx = 0;
-        env->position.x = env->start_position[0];
-        env->position.y = env->start_position[1];
-        env->position.z = env->start_position[2];
+        env->position.x = env->start_position[0] + rndf_range(&env->rng, -0.5f, 0.5f);
+        env->position.y = env->start_position[1] + rndf_range(&env->rng, -0.5f, 0.5f);
+        env->position.z = env->start_position[2] + rndf_range(&env->rng, 0.0f, 0.3f);
+        init_yaw = env->gate_yaws[0] + rndf_range(&env->rng, -0.3f, 0.3f);
+        init_pitch = rndf_range(&env->rng, -0.35f, 0.35f);
+        env->velocity.x = 0.0f;
+        env->velocity.y = 0.0f;
+        env->velocity.z = 0.0f;
     }
 
-    // Small random velocity perturbation
-    env->velocity.x = rndf_range(&env->rng, -0.5f, 0.5f);
-    env->velocity.y = rndf_range(&env->rng, -0.5f, 0.5f);
-    env->velocity.z = rndf_range(&env->rng, -0.5f, 0.5f);
-
-    env->quaternion = (Quat){1.0f, 0.0f, 0.0f, 0.0f};
+    // quat = qz(yaw) * qy(pitch)
+    {
+        float cy2 = cosf(init_yaw * 0.5f), sy2 = sinf(init_yaw * 0.5f);
+        float cp2 = cosf(init_pitch * 0.5f), sp2 = sinf(init_pitch * 0.5f);
+        env->quaternion = (Quat){cy2 * cp2, -sy2 * sp2, cy2 * sp2, sy2 * cp2};
+    }
 
     env->angular_velocity.x = rndf_range(&env->rng, -0.1f, 0.1f);
     env->angular_velocity.y = rndf_range(&env->rng, -0.1f, 0.1f);
