@@ -10,6 +10,11 @@
 #include "muon.cu"
 #include "vecenv.h"
 
+// Clamp learned logstd so the policy can't degenerate into a huge-sigma
+// bang-bang controller (entropy bonus inflates logstd freely under action
+// clipping) nor collapse exploration entirely. sigma in [0.05, 0.5].
+#define LOGSTD_CLAMP(x) fminf(fmaxf((x), -3.0f), -0.6931472f)
+
 static double wall_clock() {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
@@ -410,7 +415,7 @@ __global__ void sample_logits(
 
         for (int h = 0; h < num_atns; ++h) {
             float mean = to_float(logits[logits_base + h]);
-            float log_std = to_float(logstd[logstd_base + h]);
+            float log_std = LOGSTD_CLAMP(to_float(logstd[logstd_base + h]));
             float std = expf(log_std);
 
             // Sample from N(0,1) and transform: action = mean + std * noise
@@ -698,7 +703,7 @@ __global__ void ppo_loss_compute(
     } else {
         for (int h = 0; h < a.num_atns; ++h) {
             float mean = to_float(a.logits[logits_base + h * a.logits_stride_a]);
-            float log_std = to_float(a.logstd[h]);  // logstd is (1, num_atns), broadcast over N and T
+            float log_std = LOGSTD_CLAMP(to_float(a.logstd[h]));  // logstd is (1, num_atns), broadcast over N and T
             float action = float(g.actions[nt * a.num_atns + h]);
             float lp, ent;
             ppo_continuous_head(mean, log_std, action, &lp, &ent);
@@ -747,7 +752,7 @@ __global__ void ppo_loss_compute(
     } else {
         for (int h = 0; h < a.num_atns; ++h) {
             float mean = to_float(a.logits[logits_base + h * a.logits_stride_a]);
-            float log_std = to_float(a.logstd[h]);  // logstd is (1, num_atns), broadcast over N and T
+            float log_std = LOGSTD_CLAMP(to_float(a.logstd[h]));  // logstd is (1, num_atns), broadcast over N and T
             float std = __expf(log_std);
             float var = std * std;
             float action = float(g.actions[nt * a.num_atns + h]);
