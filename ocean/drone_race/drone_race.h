@@ -95,8 +95,11 @@ static inline Vec3 quat_rotate(Quat q, Vec3 v) {
 // Rotor torque constant (all 4 identical)
 #define TORQUE_CONSTANT 0.0026277931580438244f
 
-// Torque direction z-signs per rotor
-static const float TORQUE_DIR_Z[4] = {1.0f, -1.0f, -1.0f, 1.0f};
+// Torque direction z-signs per rotor. Sign verified against the DCL sim:
+// in the sysid recording, yaw acceleration anti-correlates (r=-0.98 at the
+// 30ms motor lag) with the (m0+m3)-(m1+m2) diagonal under the old
+// [+,-,-,+] assumption -- the real drone's props spin the other way.
+static const float TORQUE_DIR_Z[4] = {-1.0f, 1.0f, 1.0f, -1.0f};
 
 // Rotor positions in body frame
 static const float ROTOR_POS[4][3] = {
