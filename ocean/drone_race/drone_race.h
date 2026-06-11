@@ -195,13 +195,17 @@ static const float HARD_START[3] = {-12.5f, 3.0f, 0.0f};
 // gate (real terrain descends along the track; actual terrain heights are
 // not mined, so the flat ground plane is approximate).
 #define NUM_ANDURIL_GATES 6
+// y NOT negated: with positive-y world coordinates this frame is an exact
+// translation of the drone's local odometry FLU frame (verified during
+// deployment bring-up; the previous negated-y version mirrored the world,
+// inverting lateral feedback when the policy ran on the real sim).
 static const float ANDURIL_GATE_POS[NUM_ANDURIL_GATES][3] = {
-    {528.90f,  -98.40f, 29.80f},
-    {505.30f,  -96.30f, 24.70f},
-    {477.60f, -100.00f, 16.10f},
-    {440.70f,  -93.70f,  5.20f},
-    {416.70f,  -98.00f,  4.41f},
-    {393.00f,  -94.40f,  3.80f},
+    {528.90f,  98.40f, 29.80f},
+    {505.30f,  96.30f, 24.70f},
+    {477.60f, 100.00f, 16.10f},
+    {440.70f,  93.70f,  5.20f},
+    {416.70f,  98.00f,  4.41f},
+    {393.00f,  94.40f,  3.80f},
 };
 
 static const float ANDURIL_GATE_YAW[NUM_ANDURIL_GATES] = {
@@ -209,7 +213,7 @@ static const float ANDURIL_GATE_YAW[NUM_ANDURIL_GATES] = {
 };
 
 // Starting grid podium (world 55220, 9930, 7729 cm), nudged 0.5 m up
-static const float ANDURIL_START[3] = {552.20f, -99.30f, 29.79f};
+static const float ANDURIL_START[3] = {552.20f, 99.30f, 29.79f};
 
 // ============================================================================
 // Logging
@@ -616,7 +620,7 @@ void c_step(DroneRaceEnv *env) {
     // Termination conditions
     bool ground_collision = env->position.z < 0.0f;
     bool oob = env->position.x < 370.0f || env->position.x > 580.0f ||
-               env->position.y < -130.0f || env->position.y > -60.0f ||
+               env->position.y < 60.0f || env->position.y > 130.0f ||
                env->position.z > 60.0f ||
                fabsf(env->angular_velocity.x) > 1000.0f ||
                fabsf(env->angular_velocity.y) > 1000.0f ||
