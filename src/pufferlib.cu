@@ -15,6 +15,11 @@
 // clipping) nor collapse exploration entirely. sigma in [0.05, 0.5].
 #define LOGSTD_CLAMP(x) fminf(fmaxf((x), -3.0f), -0.6931472f)
 
+__global__ void logstd_clamp_kernel(float* p, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) p[i] = LOGSTD_CLAMP(p[i]);
+}
+
 static double wall_clock() {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
@@ -415,7 +420,7 @@ __global__ void sample_logits(
 
         for (int h = 0; h < num_atns; ++h) {
             float mean = to_float(logits[logits_base + h]);
-            float log_std = LOGSTD_CLAMP(to_float(logstd[logstd_base + h]));
+            float log_std = to_float(logstd[logstd_base + h]);
             float std = expf(log_std);
 
             // Sample from N(0,1) and transform: action = mean + std * noise
@@ -703,7 +708,7 @@ __global__ void ppo_loss_compute(
     } else {
         for (int h = 0; h < a.num_atns; ++h) {
             float mean = to_float(a.logits[logits_base + h * a.logits_stride_a]);
-            float log_std = LOGSTD_CLAMP(to_float(a.logstd[h]));  // logstd is (1, num_atns), broadcast over N and T
+            float log_std = to_float(a.logstd[h]);  // logstd is (1, num_atns), broadcast over N and T
             float action = float(g.actions[nt * a.num_atns + h]);
             float lp, ent;
             ppo_continuous_head(mean, log_std, action, &lp, &ent);
@@ -752,7 +757,7 @@ __global__ void ppo_loss_compute(
     } else {
         for (int h = 0; h < a.num_atns; ++h) {
             float mean = to_float(a.logits[logits_base + h * a.logits_stride_a]);
-            float log_std = LOGSTD_CLAMP(to_float(a.logstd[h]));  // logstd is (1, num_atns), broadcast over N and T
+            float log_std = to_float(a.logstd[h]);  // logstd is (1, num_atns), broadcast over N and T
             float std = __expf(log_std);
             float var = std * std;
             float action = float(g.actions[nt * a.num_atns + h]);
@@ -1398,6 +1403,16 @@ void train_impl(PuffeRL& pufferl) {
                 grad_logits_puf, grad_logstd_puf, grad_values_puf, stream);
 
             muon_step(&pufferl.muon, pufferl.master_weights, pufferl.grad_puf, hypers.max_grad_norm, stream);
+            if (pufferl.is_continuous) {
+                // Project logstd back into [-3, -0.69] (sigma 0.05-0.5) so the
+                // entropy bonus can't degenerate the policy into huge-sigma
+                // bang-bang under action clipping. Param projection only;
+                // forward/backward math untouched.
+                long logstd_off = (long)pufferl.policy.hidden_dim * pufferl.policy.input_dim
+                                + (long)(pufferl.policy.output_dim + 1) * pufferl.policy.hidden_dim;
+                logstd_clamp_kernel<<<1, 32, 0, stream>>>(
+                    pufferl.master_weights.data + logstd_off, pufferl.policy.output_dim);
+            }
             if (USE_BF16) {
                 int n = numel(pufferl.param_puf.shape);
                 cast<<<grid_size(n), BLOCK_SIZE, 0, stream>>>(

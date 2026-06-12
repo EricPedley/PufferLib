@@ -544,10 +544,7 @@ static inline float dist_to_gate(DroneRaceEnv *env, int gi) {
 static void reset_agent(DroneRaceEnv *env) {
     env->tick = 0;
     env->cumulative_reward = 0.0f;
-    // Rotors start at arm idle (~5.5% of max), matching the real arm sequence.
-    for (int i = 0; i < 4; i++) {
-        env->rotor_speeds[i] = 0.055f * DR_MAX_RPM;
-    }
+    memset(env->rotor_speeds, 0, sizeof(env->rotor_speeds));
 
     // 30% of resets start from the podium like the real race: stationary,
     // tilted on the angled start pad (~18 deg measured in the DCL sim),
@@ -576,8 +573,7 @@ static void reset_agent(DroneRaceEnv *env) {
         env->position.y = env->start_position[1] + rndf_range(&env->rng, -0.5f, 0.5f);
         env->position.z = env->start_position[2] + rndf_range(&env->rng, 0.0f, 0.3f);
         init_yaw = env->gate_yaws[0] + rndf_range(&env->rng, -0.3f, 0.3f);
-        // Measured DCL start pad tilt: ~0.31 rad pitch (toward the track).
-        init_pitch = 0.31f + rndf_range(&env->rng, -0.06f, 0.06f);
+        init_pitch = rndf_range(&env->rng, -0.35f, 0.35f);
         env->velocity.x = 0.0f;
         env->velocity.y = 0.0f;
         env->velocity.z = 0.0f;
