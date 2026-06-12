@@ -354,6 +354,16 @@ void puf_zero(FloatTensor* dst, cudaStream_t stream) {
     cudaMemsetAsync(dst->data, 0, numel(dst->shape) * sizeof(float), stream);
 }
 
+__global__ void fill_kernel(precision_t* data, float value, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) data[idx] = from_float(value);
+}
+
+void puf_fill(PrecisionTensor* dst, float value, cudaStream_t stream) {
+    int n = numel(dst->shape);
+    fill_kernel<<<grid_size(n), BLOCK_SIZE, 0, stream>>>(dst->data, value, n);
+}
+
 __global__ void uniform_scale_kernel(float* data, float bound, int n) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < n) data[idx] = data[idx] * 2.0f * bound - bound;

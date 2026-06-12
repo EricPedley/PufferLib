@@ -499,6 +499,13 @@ static void decoder_init_weights(void* w, ulong* seed, cudaStream_t stream) {
         .shape = {dw->output_dim + 1, dw->hidden_dim},
     };
     puf_kaiming_init(&wt, 1.0f, (*seed)++, stream);
+    if (dw->continuous) {
+        // Low initial exploration noise (sigma ~ 0.22). Starting at
+        // logstd 0 (sigma 1) saturates tanh-squashed actions and, on
+        // fast-attitude airframes, tumbles the agent before it can reach
+        // any reward.
+        puf_fill(&dw->logstd, -1.5f, stream);
+    }
 }
 
 static void decoder_reg_params(void* w, Allocator* alloc) {
