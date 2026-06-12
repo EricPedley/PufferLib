@@ -613,11 +613,19 @@ void c_step(DroneRaceEnv *env) {
     env->rewards[0] = 0.0f;
     env->terminals[0] = 0.0f;
 
-    // Clamp actions to [-1, 1], map to [0, MAX_RPM]
+    // Clamp actions to [-1, 1], map to [0, MAX_RPM] hover-centered:
+    // a = 0 -> hover rpm fraction (sqrt(m g / (4 c2)) / MAX_RPM ~ 0.726),
+    // piecewise linear to 0 at a = -1 and MAX at a = +1. Keeps the full
+    // actuator range with no saturation dead zones while letting the
+    // zero-init policy start near hover instead of free-fall (TWR 0.47 at
+    // the old midpoint mapping). Deployment must use the same map.
+    #define DR_HOVER_FRAC 0.72545f
     float actions_0_1[4];
     for (int i = 0; i < 4; i++) {
         float a = clampf(env->actions[i], -1.0f, 1.0f);
-        actions_0_1[i] = DR_MAX_RPM * (a + 1.0f) / 2.0f;
+        float frac = a < 0.0f ? DR_HOVER_FRAC * (a + 1.0f)
+                              : DR_HOVER_FRAC + (1.0f - DR_HOVER_FRAC) * a;
+        actions_0_1[i] = DR_MAX_RPM * frac;
     }
 
     env->prev_position = env->position;
