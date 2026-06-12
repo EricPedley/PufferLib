@@ -518,7 +518,13 @@ static GateEvents detect_gate_events(DroneRaceEnv *env) {
             events.in_gate_deadzone = (new_x > 0.0f) && in_frame;
         }
 
-        events.gate_collision |= (crossed_fwd && !in_hole) || (crossed_rev && in_frame);
+        // Frame strikes and reverse crossings are crashes; a wide miss
+        // (crossing the gate plane outside the physical frame) is not fatal,
+        // it just forfeits the pass -- vital exploration signal for learning.
+        events.gate_collision |= (crossed_fwd && in_frame && !in_hole) || (crossed_rev && in_frame);
+        if (is_target && crossed_fwd && !in_frame) {
+            events.in_gate_deadzone = true;  // reuse the deadzone penalty
+        }
     }
 
     // Gate passing overrides collision
