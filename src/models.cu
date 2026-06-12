@@ -500,6 +500,16 @@ static void decoder_init_weights(void* w, ulong* seed, cudaStream_t stream) {
     };
     puf_kaiming_init(&wt, 1.0f, (*seed)++, stream);
     if (dw->continuous) {
+        // Re-init the action-mean rows (value row keeps gain 1) with tiny
+        // weights so the initial policy mean is ~0 pre-tanh: full-gain
+        // kaiming puts initial means at ~+-1, i.e. saturated actions far
+        // from neutral, which the agent may never recover from on tasks
+        // where neutral (hover) is the only survivable start.
+        PrecisionTensor wt_act = {
+            .data = dw->weight.data,
+            .shape = {dw->output_dim, dw->hidden_dim},
+        };
+        puf_kaiming_init(&wt_act, 0.01f, (*seed)++, stream);
         // Low initial exploration noise (sigma ~ 0.22). Starting at
         // logstd 0 (sigma 1) saturates tanh-squashed actions and, on
         // fast-attitude airframes, tumbles the agent before it can reach
