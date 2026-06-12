@@ -630,65 +630,95 @@ void c_reset(DroneRaceEnv *env) {
     compute_observations(env);
 }
 
+// CTBR action interface: actions = [collective, p_des, q_des, r_des].
+// The bare airframe's attitude dynamics (flip time ~28 ms) are ~3x faster
+// than the motor delay (77 ms), so motor-level exploration noise tips the
+// quad before it can travel anywhere (0/500 lucky gate passes from 1.5 m
+// out, while the gentler meteor75 airframe bootstrapped fine). An inner
+// body-rate P loop running DR_SUBSTEPS x faster than the policy gives
+// exploration noise smooth, bounded attitude excursions (11% lucky passes
+// in the same probe) and matches deployment: Betaflight acro mode tracks
+// rate setpoints with its own kHz PID.
+// Collective: a = 0 -> hover rpm fraction (sqrt(m g / (4 c2)) / MAX_RPM),
+// piecewise linear to 0 at a = -1 and MAX_RPM at a = +1, so the full
+// actuator range stays reachable with no saturation dead zones.
+#define DR_HOVER_FRAC 0.72545f
+#define DR_RATE_MAX 6.0f      // rad/s full-scale rate setpoint
+#define DR_RATE_KP 0.02f      // action units per rad/s rate error
+#define DR_SUBSTEPS 10        // inner-loop rate = DR_SUBSTEPS / dt
+
+static const float DR_MIX_Y[4] = {-1.0f, -1.0f, 1.0f, 1.0f};  // sgn(rotor y)
+static const float DR_MIX_X[4] = {-1.0f, 1.0f, -1.0f, 1.0f};  // sgn(rotor x)
+
 void c_step(DroneRaceEnv *env) {
     env->rewards[0] = 0.0f;
     env->terminals[0] = 0.0f;
 
-    // Clamp actions to [-1, 1], map to [0, MAX_RPM] hover-centered:
-    // a = 0 -> hover rpm fraction (sqrt(m g / (4 c2)) / MAX_RPM ~ 0.726),
-    // piecewise linear to 0 at a = -1 and MAX at a = +1. Keeps the full
-    // actuator range with no saturation dead zones while letting the
-    // zero-init policy start near hover instead of free-fall (TWR 0.47 at
-    // the old midpoint mapping). Deployment must use the same map.
-    #define DR_HOVER_FRAC 0.72545f
-    float actions_0_1[4];
-    for (int i = 0; i < 4; i++) {
-        float a = clampf(env->actions[i], -1.0f, 1.0f);
-        float frac = a < 0.0f ? DR_HOVER_FRAC * (a + 1.0f)
-                              : DR_HOVER_FRAC + (1.0f - DR_HOVER_FRAC) * a;
-        actions_0_1[i] = DR_MAX_RPM * frac;
+    float coll = clampf(env->actions[0], -1.0f, 1.0f);
+    float wd_x = DR_RATE_MAX * clampf(env->actions[1], -1.0f, 1.0f);
+    float wd_y = DR_RATE_MAX * clampf(env->actions[2], -1.0f, 1.0f);
+    float wd_z = DR_RATE_MAX * clampf(env->actions[3], -1.0f, 1.0f);
+
+    float prog = 0.0f;
+    int passes = 0;
+    bool gate_collision = false, deadzone = false;
+    bool ground_collision = false, oob = false;
+
+    float policy_dt = env->dt;
+    env->dt = policy_dt / (float)DR_SUBSTEPS;
+    for (int s = 0; s < DR_SUBSTEPS; s++) {
+        float ex = wd_x - env->angular_velocity.x;
+        float ey = wd_y - env->angular_velocity.y;
+        float ez = wd_z - env->angular_velocity.z;
+        float actions_0_1[4];
+        for (int i = 0; i < 4; i++) {
+            float a = clampf(coll + DR_RATE_KP *
+                (ex * DR_MIX_Y[i] - ey * DR_MIX_X[i] + ez * TORQUE_DIR_Z[i]),
+                -1.0f, 1.0f);
+            float frac = a < 0.0f ? DR_HOVER_FRAC * (a + 1.0f)
+                                  : DR_HOVER_FRAC + (1.0f - DR_HOVER_FRAC) * a;
+            actions_0_1[i] = DR_MAX_RPM * frac;
+        }
+
+        float d0 = dist_to_gate(env, env->target_gate_idx);
+        env->prev_position = env->position;
+        physics_step(env, actions_0_1);
+        prog += d0 - dist_to_gate(env, env->target_gate_idx);
+
+        GateEvents ev = detect_gate_events(env);
+        gate_collision |= ev.gate_collision;
+        deadzone |= ev.in_gate_deadzone;
+        if (ev.gate_passed) {
+            passes++;
+            env->target_gate_idx = (env->target_gate_idx + 1) % env->num_gates;
+        }
+
+        ground_collision = env->position.z < 0.0f;
+        oob = env->position.x < 370.0f || env->position.x > 580.0f ||
+              env->position.y < 60.0f || env->position.y > 130.0f ||
+              env->position.z > 60.0f ||
+              fabsf(env->angular_velocity.x) > 1000.0f ||
+              fabsf(env->angular_velocity.y) > 1000.0f ||
+              fabsf(env->angular_velocity.z) > 1000.0f;
+        if (gate_collision || ground_collision || oob) break;
     }
+    env->dt = policy_dt;
 
-    env->prev_position = env->position;
-    physics_step(env, actions_0_1);
-
-    // Gate events
-    GateEvents events = detect_gate_events(env);
-
-    // Termination conditions
-    bool ground_collision = env->position.z < 0.0f;
-    bool oob = env->position.x < 370.0f || env->position.x > 580.0f ||
-               env->position.y < 60.0f || env->position.y > 130.0f ||
-               env->position.z > 60.0f ||
-               fabsf(env->angular_velocity.x) > 1000.0f ||
-               fabsf(env->angular_velocity.y) > 1000.0f ||
-               fabsf(env->angular_velocity.z) > 1000.0f;
-
-    bool terminal = events.gate_collision || ground_collision || oob;
+    bool terminal = gate_collision || ground_collision || oob;
     bool truncated = env->tick >= env->max_episode_length - 1;
 
-    // Reward computation (Python: step L395-403)
-    float new_dist = dist_to_gate(env, env->target_gate_idx);
     float omega_norm = norm3(env->angular_velocity);
-    float reward = 10.0f * (env->prev_dist_to_gate - new_dist) - 0.001f * omega_norm - 0.02f;
+    float reward = 10.0f * prog - 0.001f * omega_norm - 0.02f;
 
-    if (events.in_gate_deadzone && !events.gate_passed) {
+    if (deadzone && passes == 0) {
         reward = -0.1f;
     }
-    if (events.gate_passed) {
-        reward += 10.0f;
-    }
+    reward += 10.0f * (float)passes;
     if (terminal) {
         reward = -10.0f;
     }
+    env->log.gates_passed += (float)passes;
 
-    // Advance target gate on pass
-    if (events.gate_passed) {
-        env->target_gate_idx = (env->target_gate_idx + 1) % env->num_gates;
-        env->log.gates_passed += 1.0f;
-    }
-
-    // Update prev_dist (possibly to new target gate after pass)
     env->prev_dist_to_gate = dist_to_gate(env, env->target_gate_idx);
 
     env->tick++;
@@ -699,7 +729,7 @@ void c_step(DroneRaceEnv *env) {
         env->terminals[0] = 1.0f;
         env->log.episode_return += env->cumulative_reward;
         env->log.episode_length += (float)env->tick;
-        if (events.gate_collision) env->log.gate_collisions += 1.0f;
+        if (gate_collision) env->log.gate_collisions += 1.0f;
         if (ground_collision) env->log.ground_collisions += 1.0f;
         if (oob) env->log.oob += 1.0f;
         if (truncated && !terminal) env->log.timeout += 1.0f;
