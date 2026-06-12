@@ -13,7 +13,7 @@
 // Clamp learned logstd so the policy can't degenerate into a huge-sigma
 // bang-bang controller (entropy bonus inflates logstd freely under action
 // clipping) nor collapse exploration entirely. sigma in [0.05, 0.5].
-#define LOGSTD_CLAMP(x) fminf(fmaxf((x), -3.0f), -0.6931472f)
+#define LOGSTD_CLAMP(x) fminf(fmaxf((x), -3.0f), 0.0f)
 
 __global__ void logstd_clamp_kernel(float* p, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
