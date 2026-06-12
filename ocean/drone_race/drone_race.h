@@ -707,8 +707,13 @@ void c_step(DroneRaceEnv *env) {
     bool terminal = gate_collision || ground_collision || oob;
     bool truncated = env->tick >= env->max_episode_length - 1;
 
+    // Alive bonus instead of the reference time penalty: with 23-37 m gate
+    // spacing, zero-progress flight is unavoidable for long stretches, and
+    // a per-step penalty plus discounting makes crashing immediately optimal
+    // (-10 now beats -0.03/step plus -10 later). Bonus ordering: racing
+    // (progress + gates) >> hovering alive >> crashing.
     float omega_norm = norm3(env->angular_velocity);
-    float reward = 10.0f * prog - 0.001f * omega_norm - 0.02f;
+    float reward = 10.0f * prog - 0.001f * omega_norm + 0.02f;
 
     if (deadzone && passes == 0) {
         reward = -0.1f;
