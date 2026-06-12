@@ -157,7 +157,8 @@ struct PPOKernelArgs {
     const float* adv_var;
     const int* act_sizes;
     int num_atns;
-    float clip_coef, vf_clip_coef, vf_coef, ent_coef;
+    float clip_coef, vf_clip_coef, vf_coef;
+    const float* ent_coef;   // device scalar (annealed)
     int T_seq, A_total, N;
     int logits_stride_n, logits_stride_t, logits_stride_a;
     int values_stride_n, values_stride_t;
@@ -329,6 +330,8 @@ typedef struct {
     nvmlDevice_t nvml_device;
     long epoch;
     long global_step;
+    int eval_deterministic;   // set during eval epochs: rollouts use the mean
+    float* ent_coef_dev;      // device scalar: annealed entropy coefficient
     double start_time;
     double last_log_time;
     long last_log_step;
@@ -389,7 +392,8 @@ __global__ void sample_logits(
         precision_t* __restrict__ actions,    // (B, num_atns)
         precision_t* __restrict__ logprobs,   // (B,)
         precision_t* __restrict__ value_out,  // (B,)
-        curandStatePhilox4_32_10_t* __restrict__ rng_states) {
+        curandStatePhilox4_32_10_t* __restrict__ rng_states,
+        int deterministic) {              // eval: use the mean, no sampling
     int B = dec_out.shape[0];
     int fused_cols = dec_out.shape[1];
     int num_atns = numel(act_sizes_puf.shape);
@@ -424,7 +428,7 @@ __global__ void sample_logits(
             float std = expf(log_std);
 
             // Sample from N(0,1) and transform: action = mean + std * noise
-            float noise = curand_normal(&state);
+            float noise = deterministic ? 0.0f : curand_normal(&state);
             float action = mean + std * noise;
 
             // Log probability: -0.5 * ((action - mean) / std)^2 - 0.5 * log(2*pi) - log(std)
@@ -553,7 +557,7 @@ extern "C" void net_callback_wrapper(void* ctx, int buf, int t) {
     sample_logits<<<grid_size(block_size), BLOCK_SIZE, 0, stream>>>(
         dec_puf, p_logstd, pufferl->act_sizes_puf,
         act_slice.data, lp_slice.data, val_slice.data,
-        pufferl->rng_states[buf]);
+        pufferl->rng_states[buf], pufferl->eval_deterministic);
 
     // Copy actions to env
     long act_cols = env.actions.shape[1];
@@ -658,7 +662,7 @@ __global__ void ppo_loss_compute(
     // grad_loss is always 1.0 (set in post_create, never changes)
     float dL = inv_NT;
     float d_pg_loss = dL;
-    float d_entropy_term = dL * (-a.ent_coef);
+    float d_entropy_term = dL * (-(*a.ent_coef));
 
     // Value loss (forward) + value gradient (backward)
 
@@ -769,7 +773,7 @@ __global__ void ppo_loss_compute(
     }
 
     // Forward: loss partials
-    float thread_loss = (pg_loss + a.vf_coef * v_loss - a.ent_coef * total_entropy) * inv_NT;
+    float thread_loss = (pg_loss + a.vf_coef * v_loss - (*a.ent_coef) * total_entropy) * inv_NT;
     block_losses[LOSS_PG][tid] = pg_loss * inv_NT;
     block_losses[LOSS_VF][tid] = v_loss * inv_NT;
     block_losses[LOSS_ENT][tid] = total_entropy * inv_NT;
@@ -876,7 +880,7 @@ void ppo_loss_fwd_bwd(
         PrecisionTensor& logstd,     // continuous logstd or empty
         TrainGraph& graph,
         IntTensor& act_sizes, FloatTensor& losses_acc,
-        float clip_coef, float vf_clip_coef, float vf_coef, float ent_coef,
+        float clip_coef, float vf_clip_coef, float vf_coef, const float* ent_coef,
         PPOBuffersPuf& bufs, bool is_continuous,
         cudaStream_t stream) {
     int N = dec_out.shape[0], T = dec_out.shape[1], fused_cols = dec_out.shape[2];
@@ -1280,6 +1284,14 @@ inline float cosine_annealing(float lr_base, float lr_min, long t, long T) {
 }
 
 void train_impl(PuffeRL& pufferl) {
+    {
+        // Linear entropy annealing: ent_coef * (1 - progress).
+        float progress = (float)pufferl.global_step / (float)pufferl.hypers.total_timesteps;
+        if (progress > 1.0f) progress = 1.0f;
+        float annealed = pufferl.hypers.ent_coef * (1.0f - progress);
+        cudaMemcpyAsync(pufferl.ent_coef_dev, &annealed, sizeof(float),
+            cudaMemcpyHostToDevice, pufferl.default_stream);
+    }
     // Update to HypersT& p
     HypersT& hypers = pufferl.hypers;
 
@@ -1393,7 +1405,7 @@ void train_impl(PuffeRL& pufferl) {
 
             ppo_loss_fwd_bwd(dec_puf, p_logstd, graph,
                 pufferl.act_sizes_puf, pufferl.losses_puf,
-                hypers.clip_coef, hypers.vf_clip_coef, hypers.vf_coef, hypers.ent_coef,
+                hypers.clip_coef, hypers.vf_clip_coef, hypers.vf_coef, pufferl.ent_coef_dev,
                 pufferl.ppo_bufs_puf, pufferl.is_continuous, stream);
 
             FloatTensor grad_logits_puf = pufferl.ppo_bufs_puf.grad_logits;
@@ -1525,6 +1537,11 @@ std::unique_ptr<PuffeRL> create_pufferl_impl(HypersT& hypers,
     }
     memset(pufferl->profile.accum, 0, sizeof(pufferl->profile.accum));
     nvmlInit();
+
+    // Device scalar for the annealed entropy coefficient (read by the PPO
+    // loss kernels; indirection keeps it mutable under CUDA graph capture).
+    cudaMalloc(&pufferl->ent_coef_dev, sizeof(float));
+    cudaMemcpy(pufferl->ent_coef_dev, &hypers.ent_coef, sizeof(float), cudaMemcpyHostToDevice);
     nvmlDeviceGetHandleByIndex(hypers.gpu_id, &pufferl->nvml_device);
 
     // Create policy

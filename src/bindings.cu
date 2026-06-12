@@ -131,6 +131,10 @@ void rollouts(pybind11::object pufferl_obj) {
     pybind11::gil_scoped_release no_gil;
     double t0 = wall_clock();
 
+    // Eval epochs (past total_timesteps) roll out with the mean action so the
+    // reported score reflects the deterministic policy used at deployment.
+    pufferl.eval_deterministic = pufferl.global_step >= pufferl.hypers.total_timesteps;
+
     // Zero state buffers
     for (int i = 0; i < pufferl.hypers.num_buffers; i++) {
         puf_zero(&pufferl.buffer_states[i], pufferl.default_stream);
