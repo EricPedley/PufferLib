@@ -560,14 +560,35 @@ static void reset_agent(DroneRaceEnv *env) {
         && (rand_r(&env->rng) % 100) < 30;
     float init_yaw, init_pitch;
     if (env->initialize_at_random_gates && !pad_start) {
+        // Distance-uniform init: anywhere along the segment from the
+        // previous waypoint (pad for gate 0) to 1 m before the target gate.
+        // The anduril gates are 23-37 m apart; with sigma <= 1 exploration
+        // the drone can only luck into a gate from a few meters out, so
+        // near inits bootstrap the +10 gate signal and far inits act as a
+        // schedule-free curriculum.
         int gi = rand_r(&env->rng) % env->num_gates;
         env->target_gate_idx = gi;
         float cy = cosf(env->gate_yaws[gi]);
         float sy = sinf(env->gate_yaws[gi]);
-        // Place 1m behind gate plane (negative forward direction)
-        env->position.x = env->gate_positions[gi][0] - cy;
-        env->position.y = env->gate_positions[gi][1] - sy;
-        env->position.z = env->gate_positions[gi][2];
+        float from[3];
+        if (gi == 0) {
+            from[0] = env->start_position[0];
+            from[1] = env->start_position[1];
+            from[2] = env->start_position[2];
+        } else {
+            from[0] = env->gate_positions[gi - 1][0];
+            from[1] = env->gate_positions[gi - 1][1];
+            from[2] = env->gate_positions[gi - 1][2];
+        }
+        float to[3] = {
+            env->gate_positions[gi][0] - cy,
+            env->gate_positions[gi][1] - sy,
+            env->gate_positions[gi][2],
+        };
+        float f = rndf_range(&env->rng, 0.0f, 1.0f);
+        env->position.x = from[0] + f * (to[0] - from[0]) + rndf_range(&env->rng, -0.5f, 0.5f);
+        env->position.y = from[1] + f * (to[1] - from[1]) + rndf_range(&env->rng, -0.5f, 0.5f);
+        env->position.z = from[2] + f * (to[2] - from[2]) + rndf_range(&env->rng, -0.3f, 0.3f);
         init_yaw = env->gate_yaws[gi] + rndf_range(&env->rng, -0.5f, 0.5f);
         init_pitch = rndf_range(&env->rng, -0.15f, 0.15f);
         env->velocity.x = rndf_range(&env->rng, -0.5f, 0.5f);
