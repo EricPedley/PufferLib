@@ -263,6 +263,14 @@ typedef struct DroneRaceEnv {
     int num_gates;
     float start_position[3];
 
+    // Per-episode track scaling (schedule-free curriculum): gates are
+    // contracted about the start pad by a random factor each episode, so
+    // short-spacing episodes keep dense gate rewards flowing while
+    // full-scale episodes extend the behavior to the real track.
+    const float (*track_gates_full)[3];
+    float scaled_gates[16][3];
+    float track_scale;
+
     // Precomputed relative gate info
     float (*gate_pos_rel)[3];
     float *gate_yaw_rel;
@@ -327,6 +335,8 @@ static void precompute_relative_gates(DroneRaceEnv *env) {
 
 static void init(DroneRaceEnv *env) {
     // Default to easy track
+    env->track_gates_full = ANDURIL_GATE_POS;
+    env->track_scale = 1.0f;
     env->gate_positions = ANDURIL_GATE_POS;
     env->gate_yaws = ANDURIL_GATE_YAW;
     env->num_gates = NUM_ANDURIL_GATES;
@@ -551,6 +561,23 @@ static void reset_agent(DroneRaceEnv *env) {
     env->tick = 0;
     env->cumulative_reward = 0.0f;
     memset(env->rotor_speeds, 0, sizeof(env->rotor_speeds));
+
+    // Per-episode track scale in [1/3, 1] about the start pad. At 1/3 the
+    // anduril gate spacing (~8-13 m) matches the tracks this recipe is
+    // known to learn; full-scale-only training peaked at 0.1 gates and
+    // collapsed.
+    if (env->track_gates_full != NULL) {
+        env->track_scale = rndf_range(&env->rng, 0.3333f, 1.0f);
+        for (int i = 0; i < env->num_gates; i++) {
+            for (int k = 0; k < 3; k++) {
+                env->scaled_gates[i][k] = env->start_position[k]
+                    + env->track_scale
+                      * (env->track_gates_full[i][k] - env->start_position[k]);
+            }
+        }
+        env->gate_positions = env->scaled_gates;
+        precompute_relative_gates(env);
+    }
 
     // 30% of resets start from the podium like the real race: stationary,
     // tilted on the angled start pad (~18 deg measured in the DCL sim),
