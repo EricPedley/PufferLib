@@ -113,6 +113,16 @@ static const float ROTOR_POS[4][3] = {
 #define DELAY_RISING_INV  (1.0f / 0.07730277168264207f)
 #define DELAY_FALLING_INV (1.0f / 0.06799660081172451f)
 
+// First-order body-rate response fitted to the DCL sim recording
+// (omega' = (K*tau - omega)/tc): steady-state rate = K * torque.
+// Max rates ~22 rad/s roll/pitch, ~18 rad/s yaw at full differential.
+#define DR_RATE_K_ROLL  58.6f
+#define DR_RATE_K_PITCH 60.9f
+#define DR_RATE_K_YAW   1107.8f
+#define DR_RATE_TC_ROLL_INV  (1.0f / 0.0676f)
+#define DR_RATE_TC_PITCH_INV (1.0f / 0.0635f)
+#define DR_RATE_TC_YAW_INV   (1.0f / 0.1333f)
+
 // ============================================================================
 // Gate track data (z-negated from Python z-down to z-up)
 // ============================================================================
@@ -402,19 +412,15 @@ static void physics_step(DroneRaceEnv *env, float actions_0_1[4]) {
     env->velocity = add3(env->velocity, scalmul3(linear_acc, env->dt));
     env->position = add3(env->position, scalmul3(env->velocity, env->dt));
 
-    // 7. Angular dynamics
-    Vec3 I_omega = {IXX * env->angular_velocity.x,
-                    IYY * env->angular_velocity.y,
-                    IZZ * env->angular_velocity.z};
-    Vec3 gyro = cross3(env->angular_velocity, I_omega);
-    Vec3 angular_acc = {
-        (torque_body.x - gyro.x) * IXX_INV,
-        (torque_body.y - gyro.y) * IYY_INV,
-        (torque_body.z - gyro.z) * IZZ_INV,
-    };
-    env->angular_velocity.x = clampf(env->angular_velocity.x + angular_acc.x * env->dt, -100.0f, 100.0f);
-    env->angular_velocity.y = clampf(env->angular_velocity.y + angular_acc.y * env->dt, -100.0f, 100.0f);
-    env->angular_velocity.z = clampf(env->angular_velocity.z + angular_acc.z * env->dt, -100.0f, 100.0f);
+    // 7. Angular dynamics: first-order rate response, NOT a rigid body.
+    // Re-identified from the DCL sim recording (experiment_sysid_data.npz):
+    // body rate tracks torque first-order (replay corr 0.992-0.995 per
+    // axis), while the rigid-body model with the sysid-CLI inertia
+    // predicts ~500x the measured rate energy (corr -0.45 on roll). The
+    // sim's rotational response is heavily damped: omega_ss = K * tau.
+    env->angular_velocity.x += (DR_RATE_K_ROLL  * torque_body.x - env->angular_velocity.x) * (env->dt * DR_RATE_TC_ROLL_INV);
+    env->angular_velocity.y += (DR_RATE_K_PITCH * torque_body.y - env->angular_velocity.y) * (env->dt * DR_RATE_TC_PITCH_INV);
+    env->angular_velocity.z += (DR_RATE_K_YAW   * torque_body.z - env->angular_velocity.z) * (env->dt * DR_RATE_TC_YAW_INV);
 
     // 8. Quaternion integration
     Quat omega_quat = {0.0f, env->angular_velocity.x, env->angular_velocity.y, env->angular_velocity.z};
@@ -560,7 +566,12 @@ static inline float dist_to_gate(DroneRaceEnv *env, int gi) {
 static void reset_agent(DroneRaceEnv *env) {
     env->tick = 0;
     env->cumulative_reward = 0.0f;
-    memset(env->rotor_speeds, 0, sizeof(env->rotor_speeds));
+    // Rotors start at hover rpm (reference repo + Eschmann'23 both do this):
+    // zero-rpm init plus ~70 ms spin-up is an unrecoverable free-fall/moment
+    // transient on agile airframes.
+    for (int i = 0; i < 4; i++) {
+        env->rotor_speeds[i] = 0.72545f * DR_MAX_RPM;
+    }
 
     // Per-episode track scale in [1/3, 1] about the start pad. At 1/3 the
     // anduril gate spacing (~8-13 m) matches the tracks this recipe is
