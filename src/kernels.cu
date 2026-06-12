@@ -314,6 +314,17 @@ __global__ void cast(float* __restrict__ dst,
 }
 #endif
 
+// Squashed-Gaussian env-action copy: rollout buffers store the pre-tanh
+// sample u (so the train path never needs atanh of a bf16-rounded action);
+// the env executes tanh(u).
+__global__ void cast_tanh(float* __restrict__ dst,
+        const precision_t* __restrict__ src, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        dst[idx] = tanhf(to_float(src[idx]));
+    }
+}
+
 __global__ void cast(precision_t* __restrict__ dst,
         const unsigned char* __restrict__ src, int n) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;

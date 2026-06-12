@@ -427,13 +427,18 @@ __global__ void sample_logits(
             float log_std = to_float(logstd[logstd_base + h]);
             float std = expf(log_std);
 
-            // Sample from N(0,1) and transform: action = mean + std * noise
+            // Sample pre-tanh: u = mean + std * noise. The env executes
+            // tanh(u) (applied in the env-action copy); buffers store u.
             float noise = deterministic ? 0.0f : curand_normal(&state);
             float action = mean + std * noise;
 
-            // Log probability: -0.5 * ((action - mean) / std)^2 - 0.5 * log(2*pi) - log(std)
+            // Log probability of the squashed action tanh(u):
+            // gaussian_logp(u) - log(1 - tanh(u)^2), with
+            // log(1 - tanh(u)^2) = 2*(log2 - u - softplus(-2u))
             float normalized = (action - mean) / std;
             float log_prob = -0.5f * normalized * normalized - 0.5f * LOG_2PI - log_std;
+            float sp = fmaxf(-2.0f * action, 0.0f) + log1pf(expf(-fabsf(2.0f * action)));
+            log_prob -= 2.0f * (0.6931471805599453f - action - sp);
 
             actions[idx * num_atns + h] = from_float(action);
             total_log_prob += log_prob;
@@ -559,10 +564,16 @@ extern "C" void net_callback_wrapper(void* ctx, int buf, int t) {
         act_slice.data, lp_slice.data, val_slice.data,
         pufferl->rng_states[buf], pufferl->eval_deterministic);
 
-    // Copy actions to env
+    // Copy actions to env. Continuous: buffers hold the pre-tanh sample u;
+    // the env executes the squashed action tanh(u).
     long act_cols = env.actions.shape[1];
-    cast<<<grid_size(numel(act_slice.shape)), BLOCK_SIZE, 0, stream>>>(
-            env.actions.data + start * act_cols, act_slice.data, numel(act_slice.shape));
+    if (dw->continuous) {
+        cast_tanh<<<grid_size(numel(act_slice.shape)), BLOCK_SIZE, 0, stream>>>(
+                env.actions.data + start * act_cols, act_slice.data, numel(act_slice.shape));
+    } else {
+        cast<<<grid_size(numel(act_slice.shape)), BLOCK_SIZE, 0, stream>>>(
+                env.actions.data + start * act_cols, act_slice.data, numel(act_slice.shape));
+    }
 
     if (capturing) {
         cudaGraph_t _graph;
@@ -614,10 +625,15 @@ __device__ __forceinline__ void ppo_continuous_head(
         float* out_logp, float* out_entropy) {
     constexpr float HALF_LOG_2PI = 0.9189385332046727f;
     constexpr float HALF_1_PLUS_LOG_2PI = 1.4189385332046727f;
+    // action = pre-tanh sample u. Squashed-action logp adds
+    // -log(1 - tanh(u)^2) = -2*(log2 - u - softplus(-2u)); the correction is
+    // constant w.r.t. mean/logstd, so the backward pass is unchanged.
     float std = __expf(log_std);
     float normalized = (action - mean) / std;
-    *out_logp = -0.5f * normalized * normalized - HALF_LOG_2PI - log_std;
-    *out_entropy = HALF_1_PLUS_LOG_2PI + log_std;
+    float sp = fmaxf(-2.0f * action, 0.0f) + log1pf(__expf(-fabsf(2.0f * action)));
+    *out_logp = -0.5f * normalized * normalized - HALF_LOG_2PI - log_std
+              - 2.0f * (0.6931471805599453f - action - sp);
+    *out_entropy = HALF_1_PLUS_LOG_2PI + log_std;  // base-Gaussian proxy
 }
 
 __global__ void ppo_loss_compute(
