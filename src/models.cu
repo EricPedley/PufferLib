@@ -14,7 +14,7 @@
 // highway). Used for fully-observed envs (e.g. drone_race) where memory buys
 // nothing. Keeps the fast C trainer + full depth; only the temporal scan is
 // removed. Set to 0 to restore the recurrent MinGRU.
-#define MINGRU_FEEDFORWARD 1
+#define MINGRU_FEEDFORWARD 0
 
 // Signatures used by encoder and decoder. Writing custom nets in 4.0 requires a fair bit of code,
 // because you are responsible for defining your own activation and gradient buffers.
