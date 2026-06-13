@@ -9,6 +9,13 @@
 
 #include "kernels.cu"
 
+// MINGRU_FEEDFORWARD: drop cross-timestep recurrence, turning the MinGRU stack
+// into a feedforward gated MLP (per-step out = sigmoid(gate)*g(hidden), then
+// highway). Used for fully-observed envs (e.g. drone_race) where memory buys
+// nothing. Keeps the fast C trainer + full depth; only the temporal scan is
+// removed. Set to 0 to restore the recurrent MinGRU.
+#define MINGRU_FEEDFORWARD 1
+
 // Signatures used by encoder and decoder. Writing custom nets in 4.0 requires a fair bit of code,
 // because you are responsible for defining your own activation and gradient buffers.
 // In practice, this is fairly simple. See our Encoder and Decoder for examples.
@@ -120,7 +127,12 @@ __global__ void mingru_gate(precision_t* out, precision_t* next_state,
     float hidden = to_float(combined[combined_base + h]);
     float gate = to_float(combined[combined_base + H + h]);
     float proj = to_float(combined[combined_base + 2*H + h]);
+#if MINGRU_FEEDFORWARD
+    float state = 0.0f;  // no recurrence: lerp(0, hidden_tilde, gate) = gate*hidden_tilde
+    (void)state_in;
+#else
     float state = to_float(state_in[idx]);
+#endif
     float x = to_float(x_in[idx]);
 
     // mingru_gate computation
@@ -134,6 +146,67 @@ __global__ void mingru_gate(precision_t* out, precision_t* next_state,
     // Highway connection: sigmoid(proj) * mingru_out + (1 - sigmoid(proj)) * x (highway gate)
     float proj_sigmoid = sigmoid(proj);
     out[idx] = from_float(proj_sigmoid * mingru_out + (1.0f - proj_sigmoid) * x);
+}
+
+// Feedforward (non-recurrent) MinGRU layer. Operates on N = B*TT independent
+// rows; no time mixing. Per element:
+//   m   = sigmoid(gate) * g(hidden),   g(h) = h+0.5 (h>=0) else sigmoid(h)
+//   out = sigmoid(proj) * m + (1 - sigmoid(proj)) * x        (highway)
+// Uses real sigmoid for g() so forward/backward match exactly (the recurrent
+// scan path also uses real sigmoid via log_g).
+__global__ void mingru_gate_ff_forward(precision_t* __restrict__ out,
+        const precision_t* __restrict__ combined, const precision_t* __restrict__ x_in,
+        int H, int N) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= N * H) {
+        return;
+    }
+    int r = idx / H, h = idx % H;
+    int cb = r * 3 * H;
+    float hidden = to_float(combined[cb + h]);
+    float gate = to_float(combined[cb + H + h]);
+    float proj = to_float(combined[cb + 2*H + h]);
+    float x = to_float(x_in[idx]);
+
+    float gate_sigmoid = sigmoid(gate);
+    float hidden_tilde = (hidden >= 0.0f) ? hidden + 0.5f : sigmoid(hidden);
+    float m = gate_sigmoid * hidden_tilde;
+    float proj_sigmoid = sigmoid(proj);
+    out[idx] = from_float(proj_sigmoid * m + (1.0f - proj_sigmoid) * x);
+}
+
+__global__ void mingru_gate_ff_backward(precision_t* __restrict__ grad_combined,
+        precision_t* __restrict__ grad_input, const precision_t* __restrict__ combined,
+        const precision_t* __restrict__ x_in, const precision_t* __restrict__ grad_out,
+        int H, int N) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= N * H) {
+        return;
+    }
+    int r = idx / H, h = idx % H;
+    int cb = r * 3 * H;
+    float hidden = to_float(combined[cb + h]);
+    float gate = to_float(combined[cb + H + h]);
+    float proj = to_float(combined[cb + 2*H + h]);
+    float x = to_float(x_in[idx]);
+    float go = to_float(grad_out[idx]);
+
+    float zg = sigmoid(gate);
+    float ht = (hidden >= 0.0f) ? hidden + 0.5f : sigmoid(hidden);
+    float m = zg * ht;
+    float pg = sigmoid(proj);
+
+    float grad_m = go * pg;
+    float grad_proj = go * (m - x) * pg * (1.0f - pg);
+    grad_input[idx] = from_float(go * (1.0f - pg));
+
+    float grad_gate = grad_m * ht * zg * (1.0f - zg);
+    float dht = (hidden >= 0.0f) ? 1.0f : (sigmoid(hidden) * (1.0f - sigmoid(hidden)));
+    float grad_hidden = grad_m * zg * dht;
+
+    grad_combined[cb + h] = from_float(grad_hidden);
+    grad_combined[cb + H + h] = from_float(grad_gate);
+    grad_combined[cb + 2*H + h] = from_float(grad_proj);
 }
 
 // Prefix scan buffers
@@ -747,7 +820,14 @@ static PrecisionTensor mingru_forward_train(void* w, PrecisionTensor x, Precisio
         a->scan_bufs[i].combined_ptr = a->combined_bufs[i].data;
         a->scan_bufs[i].state_ptr = state_i.data;
         a->scan_bufs[i].input_ptr = a->saved_inputs[i].data;
+#if MINGRU_FEEDFORWARD
+        // B == B_TT here: every row is an independent feedforward sample.
+        mingru_gate_ff_forward<<<grid_size(B*m->hidden), BLOCK_SIZE, 0, stream>>>(
+            a->scan_bufs[i].out.data, a->combined_bufs[i].data, a->saved_inputs[i].data,
+            m->hidden, B);
+#else
         mingru_scan_forward<<<grid_size(B*m->hidden), BLOCK_SIZE, 0, stream>>>(a->scan_bufs[i]);
+#endif
         x = a->scan_bufs[i].out;
     }
     return x;
@@ -758,8 +838,15 @@ static PrecisionTensor mingru_backward(void* w, PrecisionTensor grad, void* acti
     MinGRUActivations* a = (MinGRUActivations*)activations;
     for (int i = m->num_layers - 1; i >= 0; i--) {
         PrefixScan& scan = a->scan_bufs[i];
+#if MINGRU_FEEDFORWARD
+        int N_ff = scan.B * scan.T;  // B_TT independent rows
+        mingru_gate_ff_backward<<<grid_size(N_ff*scan.H), BLOCK_SIZE, 0, stream>>>(
+            scan.grad_combined.data, scan.grad_input.data, a->combined_bufs[i].data,
+            a->saved_inputs[i].data, grad.data, scan.H, N_ff);
+#else
         mingru_scan_backward<<<grid_size(scan.B*scan.H), BLOCK_SIZE, 0, stream>>>(
             scan, grad.data, a->grad_next_state.data);
+#endif
         puf_mm_tn(&scan.grad_combined, &a->saved_inputs[i], &a->wgrad_scratch[i], stream);
         puf_mm_nn(&scan.grad_combined, &m->weights[i], &a->grad_input_buf, stream);
         int n = numel(scan.grad_input.shape);
