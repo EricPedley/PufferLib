@@ -11,9 +11,11 @@
 #include "vecenv.h"
 
 // Clamp learned logstd so the policy can't degenerate into a huge-sigma
-// bang-bang controller (entropy bonus inflates logstd freely under action
-// clipping) nor collapse exploration entirely. sigma in [0.05, 0.5].
-#define LOGSTD_CLAMP(x) fminf(fmaxf((x), -3.0f), 0.0f)
+// bang-bang controller (policy gradient inflates logstd freely under action
+// squashing even at ent_coef=0) nor collapse exploration entirely.
+// Ceiling -0.9 => sigma <= 0.407: the prior 0.0 ceiling (sigma<=1) let the
+// FF policy pin at sigma=1 (entropy 5.68) and learn nothing. sigma in [0.05, 0.41].
+#define LOGSTD_CLAMP(x) fminf(fmaxf((x), -3.0f), -0.9f)
 
 __global__ void logstd_clamp_kernel(float* p, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
