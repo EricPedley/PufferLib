@@ -10,28 +10,15 @@
 #include "muon.cu"
 #include "vecenv.h"
 
-// logstd is NON-LEARNABLE: held on a cosine decay from SIGMA_HI -> SIGMA_LO over
-// training. Learning logstd is the bug: under action squashing the policy
-// gradient has a systematic upward bias on sigma (raising it is "free" even at
-// ent_coef=0), so a learned logstd inflates to whatever ceiling a clamp sets and
-// destroys an already-good policy. Empirically a clamp at sigma<=0.41 still let
-// a recurrent policy peak at 0.88 gates then collapse to 0.02 as sigma inflated.
-// A fixed schedule removes the degree of freedom entirely: explore early
-// (SIGMA_HI=0.25, just below the observed 0.23 peak), exploit late (SIGMA_LO=0.05).
-#define LOGSTD_SIGMA_HI 0.25f
-#define LOGSTD_SIGMA_LO 0.05f
-
-// Set logstd to the scheduled target (device scalar). Clobbers any optimizer
-// update each minibatch so logstd never learns. Graph-safe: target is a pointer
-// updated per-epoch outside the captured graph (like ent_coef_dev / lr_ptr).
-__global__ void logstd_set_kernel(float* p, int n, const float* target) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) p[i] = *target;
-}
-
+// logstd is LEARNABLE (standard PPO). The real cause of the collapse was an
+// unbounded trust region (clipfrac/KL grow with training independent of sigma;
+// confirmed: at flat sigma=0.24, KL/clipfrac still climb, and they scale ~linearly
+// with lr). With a sane step size logstd self-regulates like textbook PPO. The
+// clamp is only a loose safety net (sigma in [0.05, 0.5]); it should not bind in
+// normal operation.
 __global__ void logstd_clamp_kernel(float* p, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) p[i] = fminf(fmaxf(p[i], -3.0f), -0.9f);
+    if (i < n) p[i] = fminf(fmaxf(p[i], -3.0f), -0.6931472f);  // sigma in [0.05, 0.5]
 }
 
 static double wall_clock() {
@@ -346,7 +333,6 @@ typedef struct {
     long global_step;
     int eval_deterministic;   // set during eval epochs: rollouts use the mean
     float* ent_coef_dev;      // device scalar: annealed entropy coefficient
-    float* logstd_target_dev; // device scalar: scheduled (non-learnable) logstd
     double start_time;
     double last_log_time;
     long last_log_step;
@@ -1322,12 +1308,6 @@ void train_impl(PuffeRL& pufferl) {
         float annealed = pufferl.hypers.ent_coef * (1.0f - progress);
         cudaMemcpyAsync(pufferl.ent_coef_dev, &annealed, sizeof(float),
             cudaMemcpyHostToDevice, pufferl.default_stream);
-        // Non-learnable logstd: cosine decay sigma SIGMA_HI -> SIGMA_LO.
-        float sigma = cosine_annealing(LOGSTD_SIGMA_HI, LOGSTD_SIGMA_LO,
-            pufferl.global_step, pufferl.hypers.total_timesteps);
-        float logstd_target = logf(sigma);
-        cudaMemcpyAsync(pufferl.logstd_target_dev, &logstd_target, sizeof(float),
-            cudaMemcpyHostToDevice, pufferl.default_stream);
     }
     // Update to HypersT& p
     HypersT& hypers = pufferl.hypers;
@@ -1453,14 +1433,11 @@ void train_impl(PuffeRL& pufferl) {
 
             muon_step(&pufferl.muon, pufferl.master_weights, pufferl.grad_puf, hypers.max_grad_norm, stream);
             if (pufferl.is_continuous) {
-                // logstd is non-learnable: overwrite with the scheduled target
-                // every minibatch, discarding the optimizer's update. Removes the
-                // sigma-inflation degree of freedom that collapses the policy.
+                // Loose safety projection only: keep learned logstd in [0.05, 0.5].
                 long logstd_off = (long)pufferl.policy.hidden_dim * pufferl.policy.input_dim
                                 + (long)(pufferl.policy.output_dim + 1) * pufferl.policy.hidden_dim;
-                logstd_set_kernel<<<1, 32, 0, stream>>>(
-                    pufferl.master_weights.data + logstd_off, pufferl.policy.output_dim,
-                    pufferl.logstd_target_dev);
+                logstd_clamp_kernel<<<1, 32, 0, stream>>>(
+                    pufferl.master_weights.data + logstd_off, pufferl.policy.output_dim);
             }
             if (USE_BF16) {
                 int n = numel(pufferl.param_puf.shape);
@@ -1579,11 +1556,6 @@ std::unique_ptr<PuffeRL> create_pufferl_impl(HypersT& hypers,
     // loss kernels; indirection keeps it mutable under CUDA graph capture).
     cudaMalloc(&pufferl->ent_coef_dev, sizeof(float));
     cudaMemcpy(pufferl->ent_coef_dev, &hypers.ent_coef, sizeof(float), cudaMemcpyHostToDevice);
-    cudaMalloc(&pufferl->logstd_target_dev, sizeof(float));
-    {
-        float ls0 = logf(LOGSTD_SIGMA_HI);
-        cudaMemcpy(pufferl->logstd_target_dev, &ls0, sizeof(float), cudaMemcpyHostToDevice);
-    }
     nvmlDeviceGetHandleByIndex(hypers.gpu_id, &pufferl->nvml_device);
 
     // Create policy
