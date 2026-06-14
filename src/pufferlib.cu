@@ -10,15 +10,19 @@
 #include "muon.cu"
 #include "vecenv.h"
 
-// logstd is LEARNABLE (standard PPO). The real cause of the collapse was an
-// unbounded trust region (clipfrac/KL grow with training independent of sigma;
-// confirmed: at flat sigma=0.24, KL/clipfrac still climb, and they scale ~linearly
-// with lr). With a sane step size logstd self-regulates like textbook PPO. The
-// clamp is only a loose safety net (sigma in [0.05, 0.5]); it should not bind in
-// normal operation.
-__global__ void logstd_clamp_kernel(float* p, int n) {
+// logstd is LEARNABLE, but its CEILING cosine-decays over training to force an
+// explore->refine schedule: sigma free up to SIGMA_CEIL_HI early (exploration),
+// squeezed to SIGMA_CEIL_LO late (refinement). With KL early-stopping the prior
+// steep-logp KL blowup at small sigma can't happen, so annealing sigma is now safe.
+// Flat learnable sigma (~0.20) capped peak performance and never refined; this
+// drags it down. Floor stays 0.05 (-3.0).
+#define LOGSTD_SIGMA_CEIL_HI 0.22f
+#define LOGSTD_SIGMA_CEIL_LO 0.10f
+
+// ceiling is a device scalar updated per-epoch outside the graph (like ent_coef_dev).
+__global__ void logstd_clamp_kernel(float* p, int n, const float* ceiling) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) p[i] = fminf(fmaxf(p[i], -3.0f), -0.6931472f);  // sigma in [0.05, 0.5]
+    if (i < n) p[i] = fminf(fmaxf(p[i], -3.0f), *ceiling);
 }
 
 static double wall_clock() {
@@ -334,6 +338,7 @@ typedef struct {
     long global_step;
     int eval_deterministic;   // set during eval epochs: rollouts use the mean
     float* ent_coef_dev;      // device scalar: annealed entropy coefficient
+    float* logstd_ceiling_dev; // device scalar: cosine-decaying logstd ceiling
     double start_time;
     double last_log_time;
     long last_log_step;
@@ -1309,6 +1314,12 @@ void train_impl(PuffeRL& pufferl) {
         float annealed = pufferl.hypers.ent_coef * (1.0f - progress);
         cudaMemcpyAsync(pufferl.ent_coef_dev, &annealed, sizeof(float),
             cudaMemcpyHostToDevice, pufferl.default_stream);
+        // Cosine-decay the logstd ceiling: sigma SIGMA_CEIL_HI -> SIGMA_CEIL_LO.
+        float ceil_sigma = cosine_annealing(LOGSTD_SIGMA_CEIL_HI, LOGSTD_SIGMA_CEIL_LO,
+            pufferl.global_step, pufferl.hypers.total_timesteps);
+        float ceil_logstd = logf(ceil_sigma);
+        cudaMemcpyAsync(pufferl.logstd_ceiling_dev, &ceil_logstd, sizeof(float),
+            cudaMemcpyHostToDevice, pufferl.default_stream);
     }
     // Update to HypersT& p
     HypersT& hypers = pufferl.hypers;
@@ -1447,11 +1458,12 @@ void train_impl(PuffeRL& pufferl) {
 
             muon_step(&pufferl.muon, pufferl.master_weights, pufferl.grad_puf, hypers.max_grad_norm, stream);
             if (pufferl.is_continuous) {
-                // Loose safety projection only: keep learned logstd in [0.05, 0.5].
+                // Project learned logstd into [0.05, cosine-decaying ceiling].
                 long logstd_off = (long)pufferl.policy.hidden_dim * pufferl.policy.input_dim
                                 + (long)(pufferl.policy.output_dim + 1) * pufferl.policy.hidden_dim;
                 logstd_clamp_kernel<<<1, 32, 0, stream>>>(
-                    pufferl.master_weights.data + logstd_off, pufferl.policy.output_dim);
+                    pufferl.master_weights.data + logstd_off, pufferl.policy.output_dim,
+                    pufferl.logstd_ceiling_dev);
             }
             if (USE_BF16) {
                 int n = numel(pufferl.param_puf.shape);
@@ -1586,6 +1598,11 @@ std::unique_ptr<PuffeRL> create_pufferl_impl(HypersT& hypers,
     // loss kernels; indirection keeps it mutable under CUDA graph capture).
     cudaMalloc(&pufferl->ent_coef_dev, sizeof(float));
     cudaMemcpy(pufferl->ent_coef_dev, &hypers.ent_coef, sizeof(float), cudaMemcpyHostToDevice);
+    cudaMalloc(&pufferl->logstd_ceiling_dev, sizeof(float));
+    {
+        float c0 = logf(LOGSTD_SIGMA_CEIL_HI);
+        cudaMemcpy(pufferl->logstd_ceiling_dev, &c0, sizeof(float), cudaMemcpyHostToDevice);
+    }
     nvmlDeviceGetHandleByIndex(hypers.gpu_id, &pufferl->nvml_device);
 
     // Create policy
