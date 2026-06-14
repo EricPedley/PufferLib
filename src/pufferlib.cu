@@ -273,6 +273,7 @@ typedef struct {
     float vf_clip_coef;
     float vf_coef;
     float ent_coef;
+    float target_kl;  // early-stop epoch when a minibatch's approx-KL exceeds this (<=0 disables)
     // GAE
     float gamma;
     float gae_lambda;
@@ -1370,6 +1371,19 @@ void train_impl(PuffeRL& pufferl) {
     cudaEventRecord(pufferl.profile.events[1]);  // pre-loop end
 
     int total_minibatches = hypers.replay_ratio * batch_size / hypers.minibatch_size;
+    // KL early-stopping: track per-minibatch approx-KL (delta of the accumulated
+    // losses_puf[LOSS_APPROX_KL]) and stop the epoch once a minibatch update
+    // drifts past target_kl. Bounds per-update policy drift directly — the one
+    // lever that holds regardless of sigma/lr (both only shift when KL breaches).
+    bool kl_early_stop = (hypers.target_kl > 0.0f);
+    double prev_kl_acc = 0.0;
+    if (kl_early_stop) {
+        cudaStreamSynchronize(train_stream);
+        float acc = 0.0f;
+        cudaMemcpy(&acc, (float*)pufferl.losses_puf.data + LOSS_APPROX_KL,
+            sizeof(float), cudaMemcpyDeviceToHost);
+        prev_kl_acc = acc;
+    }
     for (int mb = 0; mb < total_minibatches; ++mb) {
         cudaEventRecord(pufferl.profile.events[2]);  // start of misc (overwritten each iter)
         puf_zero(&advantages_puf, train_stream);
@@ -1473,6 +1487,22 @@ void train_impl(PuffeRL& pufferl) {
                 (const char*)graph.mb_newvalue.data, num_idx, row_bytes);
         }
         cudaEventRecord(pufferl.profile.events[4]);  // end forward
+
+        // KL early-stop: read this minibatch's approx-KL (accumulator delta) and
+        // break the epoch if it exceeded target_kl. Only after graph capture is
+        // live (train_captured); the warmup minibatch is captured-not-executed so
+        // its loss is not yet written.
+        if (kl_early_stop && pufferl.train_captured) {
+            cudaStreamSynchronize(train_stream);
+            float acc = 0.0f;
+            cudaMemcpy(&acc, (float*)pufferl.losses_puf.data + LOSS_APPROX_KL,
+                sizeof(float), cudaMemcpyDeviceToHost);
+            double kl_mb = (double)acc - prev_kl_acc;
+            prev_kl_acc = acc;
+            if (kl_mb > (double)hypers.target_kl) {
+                break;
+            }
+        }
     }
     pufferl.epoch += 1;
 
