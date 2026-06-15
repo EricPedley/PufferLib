@@ -7,6 +7,7 @@ from contextlib import contextmanager
 
 import numpy as np
 import pufferlib
+import pufferlib.pufferl  # sweep.py uses pufferlib.pufferl.unroll_nested_dict (missing import)
 
 import torch
 import gpytorch
