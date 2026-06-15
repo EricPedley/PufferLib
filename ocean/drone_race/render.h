@@ -66,6 +66,11 @@ static DrClient *dr_make_client(void) {
 }
 
 void c_render(DroneRaceEnv *env) {
+    g_log_env = env;
+    if (g_traj_fp == NULL) {
+        const char *p = getenv("DR_TRAJ_LOG");
+        if (p) g_traj_fp = fopen(p, "w");
+    }
     if (env->client == NULL) {
         env->client = dr_make_client();
     }

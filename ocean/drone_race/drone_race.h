@@ -4,6 +4,7 @@
 
 #include <math.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -563,6 +564,14 @@ static inline float dist_to_gate(DroneRaceEnv *env, int gi) {
 // Reset agent (Python: _reset_idx)
 // ============================================================================
 
+// --- env-0 trajectory logging (viz only; gated by DR_TRAJ_LOG env var) ---
+static DroneRaceEnv *g_log_env = NULL;
+static FILE *g_traj_fp = NULL;
+static int g_log_ep = -1;
+static inline int dr_logging(DroneRaceEnv *env) {
+    return g_traj_fp != NULL && env == g_log_env;
+}
+
 static void reset_agent(DroneRaceEnv *env) {
     env->tick = 0;
     env->cumulative_reward = 0.0f;
@@ -578,7 +587,8 @@ static void reset_agent(DroneRaceEnv *env) {
     // known to learn; full-scale-only training peaked at 0.1 gates and
     // collapsed.
     if (env->track_gates_full != NULL) {
-        env->track_scale = rndf_range(&env->rng, 0.3333f, 1.0f);
+        env->track_scale = dr_logging(env) ? 1.0f
+            : rndf_range(&env->rng, 0.3333f, 1.0f);
         for (int i = 0; i < env->num_gates; i++) {
             for (int k = 0; k < 3; k++) {
                 env->scaled_gates[i][k] = env->start_position[k]
@@ -594,8 +604,8 @@ static void reset_agent(DroneRaceEnv *env) {
     // tilted on the angled start pad (~18 deg measured in the DCL sim),
     // facing the travel direction. Remaining resets init just before a
     // random gate as before.
-    bool pad_start = env->initialize_at_random_gates
-        && (rand_r(&env->rng) % 100) < 30;
+    bool pad_start = dr_logging(env) ? true
+        : (env->initialize_at_random_gates && (rand_r(&env->rng) % 100) < 30);
     float init_yaw, init_pitch;
     if (env->initialize_at_random_gates && !pad_start) {
         // Distance-uniform init: anywhere along the segment from the
@@ -680,6 +690,17 @@ void c_step(DroneRaceEnv *env) {
     env->rewards[0] = 0.0f;
     env->terminals[0] = 0.0f;
 
+    if (dr_logging(env) && env->tick == 0) {
+        g_log_ep++;
+        fprintf(g_traj_fp, "G %d %d %.3f", g_log_ep, env->num_gates,
+                env->gate_hole_size);
+        for (int i = 0; i < env->num_gates; i++) {
+            fprintf(g_traj_fp, " %.3f %.3f %.3f", env->gate_positions[i][0],
+                    env->gate_positions[i][1], env->gate_positions[i][2]);
+        }
+        fprintf(g_traj_fp, "\n");
+    }
+
     float actions_0_1[4];
     for (int i = 0; i < 4; i++) {
         float a = clampf(env->actions[i], -1.0f, 1.0f);
@@ -739,6 +760,15 @@ void c_step(DroneRaceEnv *env) {
     env->cumulative_reward += reward;
     env->rewards[0] = reward;
 
+    if (dr_logging(env)) {
+        fprintf(g_traj_fp, "S %d %d %.4f %.4f %.4f %.5f %.5f %.5f %.5f %d %d %d\n",
+                g_log_ep, env->tick, env->position.x, env->position.y,
+                env->position.z, env->quaternion.w, env->quaternion.x,
+                env->quaternion.y, env->quaternion.z, env->target_gate_idx,
+                passes, (terminal || truncated) ? 1 : 0);
+        if (terminal || truncated) fflush(g_traj_fp);
+    }
+
     if (terminal || truncated) {
         env->terminals[0] = 1.0f;
         env->log.episode_return += env->cumulative_reward;
@@ -757,6 +787,11 @@ void c_step(DroneRaceEnv *env) {
 
 #ifndef DR_HAS_RENDER
 void c_render(DroneRaceEnv *env) {
+    g_log_env = env;
+    if (g_traj_fp == NULL) {
+        const char *p = getenv("DR_TRAJ_LOG");
+        if (p) g_traj_fp = fopen(p, "w");
+    }
     (void)env;
 }
 #endif
