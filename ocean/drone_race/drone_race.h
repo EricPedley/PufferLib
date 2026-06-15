@@ -753,12 +753,19 @@ void c_step(DroneRaceEnv *env) {
     // approach, which dwarfs the +10 pass so approach-then-crash ~= threading.
     // At 1.0, per-gate approach ~+28, thread +10, crash -5 -> threading wins.
     float omega_norm = norm3(env->angular_velocity);
-    float reward = 1.0f * prog - 0.0005f * omega_norm + 0.02f;
+    float reward = 1.0f * prog - 0.0005f * omega_norm + 0.005f;
+    // Ground-proximity penalty (v5/v7 base = BEST so far, 1.19 gates @52M). v6's
+    // gate-relative floor over-suppressed descent (drone flew high -> OOB 0.4, gates
+    // collapsed to 0.15), so reverted to this. Lowest gate z=3.8 so z<2 = diving at the
+    // floor; cut ground_coll only modestly but raised gates 0.97->1.19.
+    if (env->position.z < 2.0f) {
+        reward -= 0.1f * (2.0f - env->position.z);
+    }
 
     if (deadzone && passes == 0) {
         reward = -0.1f;
     }
-    reward += 10.0f * (float)passes;
+    reward += 30.0f * (float)passes;
     if (terminal) {
         reward = -5.0f;  // softer (was -10): far-off discounted +10 must not be dominated by an immediate crash
     }
