@@ -302,6 +302,13 @@ typedef struct DroneRaceEnv {
     int tick;
     float cumulative_reward;
 
+    // Domain randomization (per-episode dynamics; for sim2real transfer to DCL/
+    // betaflight whose real rate response differs from the fitted nominal model).
+    float dr_k_roll, dr_k_pitch, dr_k_yaw;
+    float dr_tc_roll_inv, dr_tc_pitch_inv, dr_tc_yaw_inv;
+    float dr_thrust_c2, dr_mass, dr_delay_rise_inv, dr_delay_fall_inv;
+    float prev_action[4];  // for action-rate (jerk) penalty
+
     // Rendering (NULL when not rendering)
     void *client;
 } DroneRaceEnv;
@@ -372,7 +379,7 @@ static void physics_step(DroneRaceEnv *env, float actions_0_1[4]) {
     // 1. Motor delay (asymmetric rising/falling)
     for (int i = 0; i < 4; i++) {
         float diff = actions_0_1[i] - env->rotor_speeds[i];
-        float delay_const = (diff > 0) ? DELAY_RISING_INV : DELAY_FALLING_INV;
+        float delay_const = (diff > 0) ? env->dr_delay_rise_inv : env->dr_delay_fall_inv;
         env->rotor_speeds[i] += diff * delay_const * env->dt;
     }
 
@@ -380,7 +387,7 @@ static void physics_step(DroneRaceEnv *env, float actions_0_1[4]) {
     float thrust_mag[4];
     for (int i = 0; i < 4; i++) {
         float w = env->rotor_speeds[i];
-        thrust_mag[i] = THRUST_C0 + THRUST_C1 * w + THRUST_C2 * w * w;
+        thrust_mag[i] = THRUST_C0 + THRUST_C1 * w + env->dr_thrust_c2 * w * w;
     }
 
     // 3. Total thrust in body frame (all thrust directions are [0,0,1])
@@ -404,9 +411,9 @@ static void physics_step(DroneRaceEnv *env, float actions_0_1[4]) {
     // 5. World-frame thrust and linear acceleration
     Vec3 thrust_world = quat_rotate(env->quaternion, total_thrust_body);
     Vec3 linear_acc = {
-        thrust_world.x / MASS,
-        thrust_world.y / MASS,
-        thrust_world.z / MASS - DR_GRAVITY
+        thrust_world.x / env->dr_mass,
+        thrust_world.y / env->dr_mass,
+        thrust_world.z / env->dr_mass - DR_GRAVITY
     };
 
     // 6. Integrate velocity and position (Euler)
@@ -419,9 +426,9 @@ static void physics_step(DroneRaceEnv *env, float actions_0_1[4]) {
     // axis), while the rigid-body model with the sysid-CLI inertia
     // predicts ~500x the measured rate energy (corr -0.45 on roll). The
     // sim's rotational response is heavily damped: omega_ss = K * tau.
-    env->angular_velocity.x += (DR_RATE_K_ROLL  * torque_body.x - env->angular_velocity.x) * (env->dt * DR_RATE_TC_ROLL_INV);
-    env->angular_velocity.y += (DR_RATE_K_PITCH * torque_body.y - env->angular_velocity.y) * (env->dt * DR_RATE_TC_PITCH_INV);
-    env->angular_velocity.z += (DR_RATE_K_YAW   * torque_body.z - env->angular_velocity.z) * (env->dt * DR_RATE_TC_YAW_INV);
+    env->angular_velocity.x += (env->dr_k_roll  * torque_body.x - env->angular_velocity.x) * (env->dt * env->dr_tc_roll_inv);
+    env->angular_velocity.y += (env->dr_k_pitch * torque_body.y - env->angular_velocity.y) * (env->dt * env->dr_tc_pitch_inv);
+    env->angular_velocity.z += (env->dr_k_yaw   * torque_body.z - env->angular_velocity.z) * (env->dt * env->dr_tc_yaw_inv);
 
     // 8. Quaternion integration
     Quat omega_quat = {0.0f, env->angular_velocity.x, env->angular_velocity.y, env->angular_velocity.z};
@@ -572,9 +579,45 @@ static inline int dr_logging(DroneRaceEnv *env) {
     return g_traj_fp != NULL && env == g_log_env;
 }
 
+// Domain randomization: per-episode dynamics scale ranges (sim2real transfer).
+// 0 disables (-> nominal model). The DCL/betaflight deploy has a different real
+// rate response than the fitted nominal; training across a band makes the policy
+// robust instead of overfit. Rate model (K, tc) is the dominant gap.
+#define DR_DOMAIN_RAND 1
+#define DR_RAND_RATE   0.35f   // K and tc per axis +/- 35%
+#define DR_RAND_THRUST 0.15f   // thrust coeff +/- 15%
+#define DR_RAND_MASS   0.15f   // mass +/- 15%
+#define DR_RAND_DELAY  0.30f   // motor delay +/- 30%
+
+static inline float dr_samp(unsigned int *rng, float nominal, float r) {
+    return nominal * rndf_range(rng, 1.0f - r, 1.0f + r);
+}
+
+static void sample_dynamics(DroneRaceEnv *env) {
+#if DR_DOMAIN_RAND
+    env->dr_k_roll  = dr_samp(&env->rng, DR_RATE_K_ROLL,  DR_RAND_RATE);
+    env->dr_k_pitch = dr_samp(&env->rng, DR_RATE_K_PITCH, DR_RAND_RATE);
+    env->dr_k_yaw   = dr_samp(&env->rng, DR_RATE_K_YAW,   DR_RAND_RATE);
+    env->dr_tc_roll_inv  = dr_samp(&env->rng, DR_RATE_TC_ROLL_INV,  DR_RAND_RATE);
+    env->dr_tc_pitch_inv = dr_samp(&env->rng, DR_RATE_TC_PITCH_INV, DR_RAND_RATE);
+    env->dr_tc_yaw_inv   = dr_samp(&env->rng, DR_RATE_TC_YAW_INV,   DR_RAND_RATE);
+    env->dr_thrust_c2 = dr_samp(&env->rng, THRUST_C2, DR_RAND_THRUST);
+    env->dr_mass      = dr_samp(&env->rng, MASS,      DR_RAND_MASS);
+    env->dr_delay_rise_inv = dr_samp(&env->rng, DELAY_RISING_INV,  DR_RAND_DELAY);
+    env->dr_delay_fall_inv = dr_samp(&env->rng, DELAY_FALLING_INV, DR_RAND_DELAY);
+#else
+    env->dr_k_roll = DR_RATE_K_ROLL; env->dr_k_pitch = DR_RATE_K_PITCH; env->dr_k_yaw = DR_RATE_K_YAW;
+    env->dr_tc_roll_inv = DR_RATE_TC_ROLL_INV; env->dr_tc_pitch_inv = DR_RATE_TC_PITCH_INV; env->dr_tc_yaw_inv = DR_RATE_TC_YAW_INV;
+    env->dr_thrust_c2 = THRUST_C2; env->dr_mass = MASS;
+    env->dr_delay_rise_inv = DELAY_RISING_INV; env->dr_delay_fall_inv = DELAY_FALLING_INV;
+#endif
+}
+
 static void reset_agent(DroneRaceEnv *env) {
     env->tick = 0;
     env->cumulative_reward = 0.0f;
+    sample_dynamics(env);
+    env->prev_action[0] = env->prev_action[1] = env->prev_action[2] = env->prev_action[3] = 0.0f;
     // Rotors start at hover rpm (reference repo + Eschmann'23 both do this):
     // zero-rpm init plus ~70 ms spin-up is an unrecoverable free-fall/moment
     // transient on agile airframes.
@@ -709,8 +752,11 @@ void c_step(DroneRaceEnv *env) {
     }
 
     float actions_0_1[4];
+    float d_action = 0.0f;  // sum |a - prev_a| for the action-rate (jerk) penalty
     for (int i = 0; i < 4; i++) {
         float a = clampf(env->actions[i], -1.0f, 1.0f);
+        d_action += fabsf(a - env->prev_action[i]);
+        env->prev_action[i] = a;
         float frac = a < 0.0f ? DR_HOVER_FRAC * (a + 1.0f)
                               : DR_HOVER_FRAC + (1.0f - DR_HOVER_FRAC) * a;
         actions_0_1[i] = DR_MAX_RPM * frac;
@@ -753,7 +799,10 @@ void c_step(DroneRaceEnv *env) {
     // approach, which dwarfs the +10 pass so approach-then-crash ~= threading.
     // At 1.0, per-gate approach ~+28, thread +10, crash -5 -> threading wins.
     float omega_norm = norm3(env->angular_velocity);
-    float reward = 1.0f * prog - 0.0005f * omega_norm + 0.005f;
+    // Action-rate (jerk) penalty: smoother motor commands -> less aggressive
+    // over-correction, which transfers better to the deploy's real dynamics
+    // (the aggressive sweep policy tipped over on takeoff in DCL/betaflight).
+    float reward = 1.0f * prog - 0.0005f * omega_norm - 0.01f * d_action + 0.005f;
     // Ground-proximity penalty (v5/v7 base = BEST so far, 1.19 gates @52M). v6's
     // gate-relative floor over-suppressed descent (drone flew high -> OOB 0.4, gates
     // collapsed to 0.15), so reverted to this. Lowest gate z=3.8 so z<2 = diving at the
