@@ -582,13 +582,14 @@ static void reset_agent(DroneRaceEnv *env) {
         env->rotor_speeds[i] = 0.72545f * DR_MAX_RPM;
     }
 
-    // Per-episode track scale in [1/3, 1] about the start pad. At 1/3 the
-    // anduril gate spacing (~8-13 m) matches the tracks this recipe is
-    // known to learn; full-scale-only training peaked at 0.1 gates and
-    // collapsed.
+    // Curriculum-free: always full-scale track. The earlier track_scale
+    // contraction [1/3,1] was a band-aid for the pre-KL-fix optimizer collapse
+    // ("full-scale peaked at 0.1 and collapsed" predates the target_kl trust
+    // region). The reference racers train curriculum-free at the FULL track via
+    // near-gate init alone (1 m before a random gate). We replicate that with
+    // gate-biased distance-uniform init below, not by shrinking the track.
     if (env->track_gates_full != NULL) {
-        env->track_scale = dr_logging(env) ? 1.0f
-            : rndf_range(&env->rng, 0.3333f, 1.0f);
+        env->track_scale = 1.0f;
         for (int i = 0; i < env->num_gates; i++) {
             for (int k = 0; k < 3; k++) {
                 env->scaled_gates[i][k] = env->start_position[k]
@@ -600,12 +601,14 @@ static void reset_agent(DroneRaceEnv *env) {
         precompute_relative_gates(env);
     }
 
-    // 30% of resets start from the podium like the real race: stationary,
+    // 15% of resets start from the podium like the real race: stationary,
     // tilted on the angled start pad (~18 deg measured in the DCL sim),
-    // facing the travel direction. Remaining resets init just before a
-    // random gate as before.
+    // facing the travel direction. The other 85% init near a random gate so the
+    // +10 pass signal is reachable from reset on the full-scale track (the
+    // curriculum replacement). Pad fraction dropped 30->15 to weight near-gate
+    // bootstrapping over the hard far-from-gate-0 podium start.
     bool pad_start = dr_logging(env) ? true
-        : (env->initialize_at_random_gates && (rand_r(&env->rng) % 100) < 30);
+        : (env->initialize_at_random_gates && (rand_r(&env->rng) % 100) < 15);
     float init_yaw, init_pitch;
     if (env->initialize_at_random_gates && !pad_start) {
         // Distance-uniform init: anywhere along the segment from the
@@ -633,7 +636,11 @@ static void reset_agent(DroneRaceEnv *env) {
             env->gate_positions[gi][1] - sy,
             env->gate_positions[gi][2],
         };
-        float f = rndf_range(&env->rng, 0.0f, 1.0f);
+        // Bias the spawn toward the gate (density 2f, like the reference's
+        // always-1-m-before-gate init): sqrt(U) puts most starts inside the
+        // gate's capture radius so the +10 bonus bootstraps, while the tail
+        // still covers the full segment for long-range progress learning.
+        float f = sqrtf(rndf_range(&env->rng, 0.0f, 1.0f));
         env->position.x = from[0] + f * (to[0] - from[0]) + rndf_range(&env->rng, -0.5f, 0.5f);
         env->position.y = from[1] + f * (to[1] - from[1]) + rndf_range(&env->rng, -0.5f, 0.5f);
         env->position.z = from[2] + f * (to[2] - from[2]) + rndf_range(&env->rng, -0.3f, 0.3f);
@@ -742,15 +749,18 @@ void c_step(DroneRaceEnv *env) {
     // a per-step penalty plus discounting makes crashing immediately optimal
     // (-10 now beats -0.03/step plus -10 later). Bonus ordering: racing
     // (progress + gates) >> hovering alive >> crashing.
+    // Progress coeff 1.0 (was 10): at 28 m gates, 10x telescopes to +280/gate
+    // approach, which dwarfs the +10 pass so approach-then-crash ~= threading.
+    // At 1.0, per-gate approach ~+28, thread +10, crash -5 -> threading wins.
     float omega_norm = norm3(env->angular_velocity);
-    float reward = 10.0f * prog - 0.001f * omega_norm + 0.02f;
+    float reward = 1.0f * prog - 0.0005f * omega_norm + 0.02f;
 
     if (deadzone && passes == 0) {
         reward = -0.1f;
     }
     reward += 10.0f * (float)passes;
     if (terminal) {
-        reward = -10.0f;
+        reward = -5.0f;  // softer (was -10): far-off discounted +10 must not be dominated by an immediate crash
     }
     env->log.gates_passed += (float)passes;
 
