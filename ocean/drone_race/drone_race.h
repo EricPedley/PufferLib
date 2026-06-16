@@ -88,10 +88,14 @@ static inline Vec3 quat_rotate(Quat q, Vec3 v) {
 #define DR_MAX_RPM 23317.0f
 #define DR_GRAVITY 9.81f
 
-// Thrust polynomial: T = c0 + c1*w + c2*w^2 (per rotor, all identical)
-#define THRUST_C0 0.0f
-#define THRUST_C1 0.0f
-#define THRUST_C2 6.8570843815422226e-09f
+// Thrust polynomial: T = c0 + c1*w + c2*w^2 (per rotor, all identical).
+// Refit 2026-06-15 from clean open-loop transient data (thrust_curve.py +
+// sysid_cli NNLS, exponents [0,1,2]). The old [0,0,6.857e-9] was the borrowed
+// l2f default, never fit to DCL -> hover frac 0.725 vs measured 0.212, 8.6x
+// too weak. Real DCL thrust is ~affine in motor frac (dominant c0,c1).
+#define THRUST_C0 0.08614791013287121f
+#define THRUST_C1 0.0003713115883537286f
+#define THRUST_C2 1.489321488646434e-09f
 
 // Rotor torque constant (all 4 identical)
 #define TORQUE_CONSTANT 0.0026277931580438244f
@@ -116,13 +120,16 @@ static const float ROTOR_POS[4][3] = {
 
 // First-order body-rate response fitted to the DCL sim recording
 // (omega' = (K*tau - omega)/tc): steady-state rate = K * torque.
-// Max rates ~22 rad/s roll/pitch, ~18 rad/s yaw at full differential.
-#define DR_RATE_K_ROLL  58.6f
-#define DR_RATE_K_PITCH 60.9f
-#define DR_RATE_K_YAW   1107.8f
-#define DR_RATE_TC_ROLL_INV  (1.0f / 0.0676f)
-#define DR_RATE_TC_PITCH_INV (1.0f / 0.0635f)
-#define DR_RATE_TC_YAW_INV   (1.0f / 0.1333f)
+// Refit 2026-06-15 against the new (affine) thrust model on the clean
+// betaflight rate square-waves (replay corr 0.99 all axes). K shrank ~3x
+// because the new thrust is ~3x stronger per motor at typical fracs; yaw K
+// is negative -- self-consistent since tau now uses the new thrust here too.
+#define DR_RATE_K_ROLL  19.89f
+#define DR_RATE_K_PITCH 20.32f
+#define DR_RATE_K_YAW   -469.10f
+#define DR_RATE_TC_ROLL_INV  (1.0f / 0.0557f)
+#define DR_RATE_TC_PITCH_INV (1.0f / 0.0537f)
+#define DR_RATE_TC_YAW_INV   (1.0f / 0.1015f)
 
 // ============================================================================
 // Gate track data (z-negated from Python z-down to z-up)
@@ -306,7 +313,7 @@ typedef struct DroneRaceEnv {
     // betaflight whose real rate response differs from the fitted nominal model).
     float dr_k_roll, dr_k_pitch, dr_k_yaw;
     float dr_tc_roll_inv, dr_tc_pitch_inv, dr_tc_yaw_inv;
-    float dr_thrust_c2, dr_mass, dr_delay_rise_inv, dr_delay_fall_inv;
+    float dr_thrust_scale, dr_mass, dr_delay_rise_inv, dr_delay_fall_inv;
     float prev_action[4];  // for action-rate (jerk) penalty
 
     // Rendering (NULL when not rendering)
@@ -387,7 +394,7 @@ static void physics_step(DroneRaceEnv *env, float actions_0_1[4]) {
     float thrust_mag[4];
     for (int i = 0; i < 4; i++) {
         float w = env->rotor_speeds[i];
-        thrust_mag[i] = THRUST_C0 + THRUST_C1 * w + env->dr_thrust_c2 * w * w;
+        thrust_mag[i] = env->dr_thrust_scale * (THRUST_C0 + THRUST_C1 * w + THRUST_C2 * w * w);
     }
 
     // 3. Total thrust in body frame (all thrust directions are [0,0,1])
@@ -601,14 +608,14 @@ static void sample_dynamics(DroneRaceEnv *env) {
     env->dr_tc_roll_inv  = dr_samp(&env->rng, DR_RATE_TC_ROLL_INV,  DR_RAND_RATE);
     env->dr_tc_pitch_inv = dr_samp(&env->rng, DR_RATE_TC_PITCH_INV, DR_RAND_RATE);
     env->dr_tc_yaw_inv   = dr_samp(&env->rng, DR_RATE_TC_YAW_INV,   DR_RAND_RATE);
-    env->dr_thrust_c2 = dr_samp(&env->rng, THRUST_C2, DR_RAND_THRUST);
+    env->dr_thrust_scale = dr_samp(&env->rng, 1.0f, DR_RAND_THRUST);
     env->dr_mass      = dr_samp(&env->rng, MASS,      DR_RAND_MASS);
     env->dr_delay_rise_inv = dr_samp(&env->rng, DELAY_RISING_INV,  DR_RAND_DELAY);
     env->dr_delay_fall_inv = dr_samp(&env->rng, DELAY_FALLING_INV, DR_RAND_DELAY);
 #else
     env->dr_k_roll = DR_RATE_K_ROLL; env->dr_k_pitch = DR_RATE_K_PITCH; env->dr_k_yaw = DR_RATE_K_YAW;
     env->dr_tc_roll_inv = DR_RATE_TC_ROLL_INV; env->dr_tc_pitch_inv = DR_RATE_TC_PITCH_INV; env->dr_tc_yaw_inv = DR_RATE_TC_YAW_INV;
-    env->dr_thrust_c2 = THRUST_C2; env->dr_mass = MASS;
+    env->dr_thrust_scale = 1.0f; env->dr_mass = MASS;
     env->dr_delay_rise_inv = DELAY_RISING_INV; env->dr_delay_fall_inv = DELAY_FALLING_INV;
 #endif
 }
@@ -622,7 +629,7 @@ static void reset_agent(DroneRaceEnv *env) {
     // zero-rpm init plus ~70 ms spin-up is an unrecoverable free-fall/moment
     // transient on agile airframes.
     for (int i = 0; i < 4; i++) {
-        env->rotor_speeds[i] = 0.72545f * DR_MAX_RPM;
+        env->rotor_speeds[i] = 0.2124f * DR_MAX_RPM;
     }
 
     // Curriculum-free: always full-scale track. The earlier track_scale
@@ -734,7 +741,7 @@ void c_reset(DroneRaceEnv *env) {
 // and MAX_RPM at a = +1, so the full actuator range stays reachable with
 // no saturation dead zones and the neutral-init policy starts at hover.
 // Deployment must use the same map.
-#define DR_HOVER_FRAC 0.72545f
+#define DR_HOVER_FRAC 0.2124f
 
 void c_step(DroneRaceEnv *env) {
     env->rewards[0] = 0.0f;
