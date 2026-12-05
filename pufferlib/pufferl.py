@@ -224,6 +224,11 @@ def _train(env_name, args, backend=Backend.C, sweep_obj=None, result_queue=None,
         return
 
     args.pop('nccl_id', None)
+    # fine-tune: start from saved weights (C backend, float build: the saved
+    # master weights are the parameters).  The optimizer state starts fresh.
+    if args.get('load_model_path') and backend is _C and sweep_obj is None:
+        backend.load_weights(pufferl, args['load_model_path'])
+        print(f"Loaded weights from {args['load_model_path']}")
     model_size = pufferl.num_params()
     if verbose:
         flat_logs = dict(unroll_nested_dict(backend.log(pufferl)))
