@@ -62,3 +62,7 @@ Guard the stub in `<env>.h` with `#ifndef DR_HAS_RENDER`. Never call `c_render` 
 - **logstd bug (fixed):** In `src/pufferlib.cu` `ppo_loss_compute`, continuous `logstd` must be indexed as `a.logstd[h]`, not `a.logstd[logits_base + h * stride]`.
 - **eval uses `horizon=1`** (set in `pufferl.py`) so render happens every step.
 - **bf16 vs float32:** default build is bf16; eval requires `--float`.
+
+## tailsitter notes
+- Sweep trials are `multiprocessing.spawn` children: killing the `pufferl sweep` parent orphans them; kill the children too.
+- Sweeps print no dashboard; results land in logs/tailsitter/<run_id>.json, final weights in checkpoints/tailsitter/<run_id>/.

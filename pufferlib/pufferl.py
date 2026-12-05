@@ -239,7 +239,7 @@ def _train(env_name, args, backend=Backend.C, sweep_obj=None, result_queue=None,
         if epoch < train_epochs:
             backend.train(pufferl)
 
-        if (epoch % args['checkpoint_interval'] == 0 or epoch == train_epochs - 1) and sweep_obj is None:
+        if ((epoch % args['checkpoint_interval'] == 0 and sweep_obj is None) or epoch == train_epochs - 1):
             model_path = os.path.join(checkpoint_dir, f'{pufferl.global_step:16d}.bin')
             backend.save_weights(pufferl, model_path)
 
@@ -386,7 +386,7 @@ def sweep(env_name, args=None, pareto=False, backend=Backend.C):
         # TODO: only 1 per sweep etc
         gpu_id = next(i for i in range(sweep_gpus) if i not in active)
         timestep_total = all_timesteps[gpu_id] if pareto else None
-        if idx > 1: # First experiment uses defaults
+        if idx > 0: # First experiment uses defaults
             sweep_obj.suggest(args, fixed_total_timesteps=timestep_total)
 
         try:

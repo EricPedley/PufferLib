@@ -41,7 +41,7 @@ if [ -n "$DEBUG" ] || [ "$MODE" = "local" ]; then
     [ "$PLATFORM" = "Linux" ] && CLANG_OPT="$CLANG_OPT -fsanitize=address,undefined,bounds,pointer-overflow,leak -fno-omit-frame-pointer"
 else
     CLANG_OPT="-O2 -DNDEBUG $CLANG_WARN"
-    NVCC_OPT="-O3"
+    NVCC_OPT="-O3 $NVCC_EXTRA"
     LINK_OPT="-O2"
 fi
 
@@ -169,7 +169,7 @@ STATIC_LIB="src/libstatic_${ENV}.a"
 [ ! -f "$BINDING_SRC" ] && echo "Error: $BINDING_SRC not found" && exit 1
 
 echo "=== Building static env: $ENV ==="
-clang -c $CLANG_OPT \
+clang -c $CLANG_OPT $ENV_CFLAGS \
     -I. -Isrc -I$SRC_DIR \
     -I./$RAYLIB_NAME/include -I$CUDA_HOME/include \
     -DPLATFORM_DESKTOP \
@@ -178,7 +178,7 @@ clang -c $CLANG_OPT \
     "$BINDING_SRC" -o "$STATIC_OBJ"
 ar rcs "$STATIC_LIB" "$STATIC_OBJ"
 
-OBS_TENSOR_T=$(strings "$STATIC_OBJ" | grep 'Tensor$' | head -1)
+OBS_TENSOR_T=$(strings "$STATIC_OBJ" | grep -oE '(Float|Byte|Int|Half|Double)Tensor$' | head -1)
 [ -z "$OBS_TENSOR_T" ] && echo "Error: Could not find OBS_TENSOR_T" && exit 1
 echo "OBS_TENSOR_T=$OBS_TENSOR_T"
 

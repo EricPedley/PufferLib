@@ -16,6 +16,13 @@
 // with lr). With a sane step size logstd self-regulates like textbook PPO. The
 // clamp is only a loose safety net (sigma in [0.05, 0.5]); it should not bind in
 // normal operation.
+__global__ void reset_state_on_done(precision_t* state, const float* term, int L, int B, int H) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= L * B * H) return;
+    int b = (idx / H) % B;
+    if (term[b] > 0.5f) state[idx] = from_float(0.0f);
+}
+
 __global__ void logstd_clamp_kernel(float* p, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) p[i] = fminf(fmaxf(p[i], -3.0f), -0.6931472f);  // sigma in [0.05, 0.5]
@@ -549,6 +556,15 @@ extern "C" void net_callback_wrapper(void* ctx, int buf, int t) {
 
     // Policy forward pass for rollouts
     PrecisionTensor state_puf = pufferl->buffer_states[buf];
+#ifdef RESET_STATE_ON_DONE
+    // a finished episode's agent starts the next from a zero recurrent state,
+    // as a deployed controller does (env.terminals marks the reset obs)
+    {
+        int L = state_puf.shape[0], H = state_puf.shape[2];
+        reset_state_on_done<<<grid_size(L * block_size * H), BLOCK_SIZE, 0, stream>>>(
+            state_puf.data, env.terminals.data + start, L, block_size, H);
+    }
+#endif
     PrecisionTensor dec_puf = policy_forward(&pufferl->policy, pufferl->weights, pufferl->buffer_activations[buf], obs_dst, state_puf, stream);
 
     // Sample actions, logprobs, values into rollout buffer
