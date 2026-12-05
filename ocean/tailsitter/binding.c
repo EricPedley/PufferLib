@@ -32,6 +32,7 @@ void my_init(Env *env, Dict *kwargs) {
     env->reward_scale = KW(reward_scale);
     env->crash_penalty = KW(crash_penalty);
     env->obs_noise = (int)KW(obs_noise);
+    env->noise_cap = KW(noise_cap);
     ts_init(env);
 }
 

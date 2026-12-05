@@ -48,6 +48,7 @@ typedef struct Tailsitter {
     float w_pos, pos_scale, w_vel, w_alive, w_rate, w_da, w_act, w_att, reward_scale, crash_penalty;
     float act_el, act_pwm;   // action range about the feedforward: deg, PWM
     int obs_noise;
+    float noise_cap;        // sensor noise scale <= this (the dynamics may go wider)
 
     // state
     const TSModel *m;
@@ -133,7 +134,7 @@ static void ts_sample(Tailsitter *env) {
     env->nd = (int)lround(delay / sim_dt);
     if (env->nd < 1) env->nd = 1;
     if (env->nd > TS_DELAY_MAX - 1) env->nd = TS_DELAY_MAX - 1;
-    real nf = env->obs_noise ? f : 0.0;
+    real nf = env->obs_noise ? (f < env->noise_cap ? f : env->noise_cap) : 0.0;
     env->noise[0] = 0.05 * nf; env->noise[1] = 0.01 * nf; env->noise[2] = 0.02 * nf;
     env->noise[3] = 0.05 * nf; env->noise[4] = 200.0 * nf;
     ts_plant_init(&env->plant, m, d);
