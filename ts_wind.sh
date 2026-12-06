@@ -26,7 +26,7 @@ GRID=${GRID:-all}                  # wind_stress grid for the main bench
 MIXED=${MIXED:-1}                  # 0: skip the mixed steady+gust bench
 EXTRA_TRAIN=${EXTRA_TRAIN:-}       # e.g. "--vec.total-agents 1024 --vec.num-threads 4" for a smoke test
 DISTILL_ARGS=${DISTILL_ARGS:-}     # e.g. "--n 256 --T 64 --iters 1 --grad-steps 1 --batch 64"
-CAP="systemd-run --user --scope -p MemoryMax=10G -p MemorySwapMax=0 -q"
+CAP="systemd-run --user --scope -p MemoryMax=${MEMMAX:-8G} -p MemorySwapMax=0 -q"
 WINDARGS="--env.wind-steady-max $WIND --env.gust-std-max $GUST --env.gust-tau-min 0.1 --env.gust-tau-max 0.6"
 FLAGS_NVCC="-DRESET_STATE_ON_DONE"
 FLAGS_ENV="-O3 -march=native -fno-math-errno -fno-trapping-math"
