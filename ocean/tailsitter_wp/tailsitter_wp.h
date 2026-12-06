@@ -76,6 +76,13 @@ typedef struct Tailsitter {
     real wind_mean[3], gust[3], gust_std, gust_tau;
     real noise[5];
     float prev_action[TS_ATN];
+    // the tracking teacher's view (ocean/tailsitter's observation of the planned
+    // lap), for distillation: its reference phase, error integral, previous action
+    int k0;
+    real eint[3];
+    float t_prev_action[TS_ATN];
+    float t_act_el, t_act_pwm;
+    int ended, last_crash, last_gates, last_misses;   // the episode that just ended (distillation)
     double env_steps;
     float dr;
     double ret, sum_gate_err, sum_speed;
@@ -233,12 +240,14 @@ static void ts_reset(Tailsitter *env) {
         for (int i = 0; i < 3; i++) { env->x[i] = w->p[0][i]; env->x[3 + i] = 0.0; }
         env->gate = 1;
         env->from_start = 1;
+        env->k0 = 0;
     } else {
         // somewhere on the lap: FlatINDI's nominal flight of the planned lap, perturbed
         int k = (int)(ts_rand(env) % (uint32_t)m->n_ref);
         memcpy(env->x, m->ref_X + TS_NX * k, sizeof(real) * TS_NX);
+        const real *r = m->ref_pva + 9 * k;    // on the planned lap, as ocean/tailsitter starts
         for (int i = 0; i < 3; i++) {
-            env->x[i] += ts_unif(env, -0.3, 0.3);
+            env->x[i] = r[i] + ts_unif(env, -0.3, 0.3);
             env->x[3 + i] += ts_unif(env, -0.3, 0.3);
             env->x[10 + i] += ts_unif(env, -0.3, 0.3);
         }
@@ -257,10 +266,12 @@ static void ts_reset(Tailsitter *env) {
         for (int i = 0; i < 3 && wp_side(w, g, env->x) >= 0.0; i++) g = wp_next(w, g);
         env->gate = g;
         env->from_start = 0;
+        env->k0 = k;
     }
     for (int i = 0; i < TS_DELAY_MAX; i++) { env->pwm_buf[i][0] = env->x[17]; env->pwm_buf[i][1] = env->x[18]; }
     env->buf_head = 0;
-    for (int i = 0; i < TS_ATN; i++) env->prev_action[i] = 0.0f;
+    for (int i = 0; i < TS_ATN; i++) env->prev_action[i] = env->t_prev_action[i] = 0.0f;
+    env->eint[0] = env->eint[1] = env->eint[2] = 0.0;
     env->ret = 0; env->sum_gate_err = 0; env->sum_speed = 0; env->laps = 0; env->lap_time = 0;
     env->t_start = 0;
     ts_compute_obs(env);
@@ -320,6 +331,134 @@ static void ts_compute_obs(Tailsitter *env) {
     for (int i = 0; i < TS_ATN; i++) o[j++] = env->prev_action[i];
 }
 
+// --- the tracking teacher's observation (distillation) --------------------------------
+
+static inline int wp_tref_idx(const Tailsitter *env, int ahead) {
+    return (env->k0 + env->tick + ahead) % env->m->n_ref;
+}
+static inline const real *wp_tref(const Tailsitter *env, int ahead) {
+    return env->m->ref_pva + 9 * wp_tref_idx(env, ahead);
+}
+
+static void wp_teacher_obs(Tailsitter *env, float *o) {
+    const TSModel *m = env->m;
+    const real *x = env->x;
+    const real *r = wp_tref(env, 0);
+    real R[3][3];
+    ts_qrot(x + 6, R);
+    if (env->noise[1] > 0) {
+        // attitude noise as a small body rotation
+        real th[3] = {env->noise[1] * ts_normal(env), env->noise[1] * ts_normal(env), env->noise[1] * ts_normal(env)};
+        real an = sqrt(ts_dot(th, th)) + 1e-12;
+        real dq[4] = {cos(an / 2), sin(an / 2) * th[0] / an, sin(an / 2) * th[1] / an, sin(an / 2) * th[2] / an}, Rd[3][3], Rn[3][3];
+        ts_qrot(dq, Rd);
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 3; j++) Rn[i][j] = R[i][0] * Rd[0][j] + R[i][1] * Rd[1][j] + R[i][2] * Rd[2][j];
+        memcpy(R, Rn, sizeof(R));
+    }
+    real p[3], v[3], om[3];
+    for (int i = 0; i < 3; i++) {
+        p[i] = x[i] + env->noise[2] * ts_normal(env);
+        v[i] = x[3 + i] + env->noise[3] * ts_normal(env);
+        om[i] = x[10 + i] + env->noise[0] * ts_normal(env);
+    }
+    // everything in the (measured) body frame: a tailsitter's response to a
+    // world-frame error flips between hover and wing-borne flight
+#define TS_BODY(vw, out) do { for (int _i = 0; _i < 3; _i++) \
+        (out)[_i] = R[0][_i] * (vw)[0] + R[1][_i] * (vw)[1] + R[2][_i] * (vw)[2]; } while (0)
+    int j = 0;
+    real w[3], bv[3];
+    for (int i = 0; i < 3; i++) w[i] = ts_clip(p[i] - r[i], -3, 3);
+    TS_BODY(w, bv);
+    for (int i = 0; i < 3; i++) o[j++] = (float)bv[i];
+    for (int i = 0; i < 3; i++) w[i] = ts_clip((v[i] - r[3 + i]) / 2.0, -5, 5);
+    TS_BODY(w, bv);
+    for (int i = 0; i < 3; i++) o[j++] = (float)bv[i];
+    for (int i = 0; i < 3; i++) w[i] = r[3 + i] / 10.0;
+    TS_BODY(w, bv);
+    for (int i = 0; i < 3; i++) o[j++] = (float)bv[i];
+    for (int i = 0; i < 3; i++) w[i] = r[6 + i] / 10.0;
+    TS_BODY(w, bv);
+    for (int i = 0; i < 3; i++) o[j++] = (float)bv[i];
+    static const int ahead[3] = {50, 125, 250};
+    for (int a = 0; a < 3; a++) {
+        const real *ra = wp_tref(env, ahead[a]);
+        for (int i = 0; i < 3; i++) w[i] = ts_clip((ra[i] - p[i]) / 5.0, -3, 3);
+        TS_BODY(w, bv);
+        for (int i = 0; i < 3; i++) o[j++] = (float)bv[i];
+    }
+    // gravity's direction (world up) in the body, and the world-frame
+    // attitude (heading matters: the lap is fixed in the world)
+    for (int a = 0; a < 3; a++) o[j++] = (float)R[1][a];
+    for (int a = 0; a < 3; a++)
+        for (int b = 0; b < 3; b++) if (a != 1) o[j++] = (float)R[a][b];
+    const real *Rr = m->ref_R + 9 * wp_tref_idx(env, 0);
+    for (int c = 0; c < 3; c += 2) {      // the reference nose and belly, in the body
+        real rc[3] = {Rr[c], Rr[3 + c], Rr[6 + c]};
+        TS_BODY(rc, bv);
+        for (int i = 0; i < 3; i++) o[j++] = (float)bv[i];
+    }
+#undef TS_BODY
+    for (int i = 0; i < 3; i++) o[j++] = (float)ts_clip(om[i] / 5.0, -5, 5);
+    for (int s = 0; s < 2; s++)
+        o[j++] = (float)((x[15 + s] + env->noise[4] * ts_normal(env) - m->trim_x[15 + s]) / 1e4);
+    for (int i = 0; i < TS_ATN; i++) o[j++] = env->t_prev_action[i];
+    const real *uf = m->ref_u + 4 * wp_tref_idx(env, 0);
+    o[j++] = (float)(uf[0] / 30.0); o[j++] = (float)(uf[1] / 30.0);
+    o[j++] = (float)((uf[2] - 0.5) * 2.0); o[j++] = (float)((uf[3] - 0.5) * 2.0);
+    // the leaky integral of the position error (tau 2 s, |.| <= 1 m s), in the
+    // body: the steady force / torque / wind a feedback-only law leaves as an offset
+    real lk = exp(-m->ctrl_dt / 2.0), bi[3], wi[3];
+    for (int i = 0; i < 3; i++) {
+        env->eint[i] = ts_clip(env->eint[i] * lk + (p[i] - r[i]) * m->ctrl_dt, -1.0, 1.0);
+        wi[i] = env->eint[i];
+    }
+    for (int i = 0; i < 3; i++) bi[i] = R[0][i] * wi[0] + R[1][i] * wi[1] + R[2][i] * wi[2];
+    for (int i = 0; i < 3; i++) o[j++] = (float)(bi[i] * 2.0);
+}
+
+// re-phase the teacher's reference to the nearest point of the planned lap
+// (searched -0.5 .. +1 s about its current phase): the teacher then follows
+// the path at the planned speed for wherever the vehicle is, which the
+// waypoint student can infer, instead of chasing a reference that a student
+// running late has fallen behind
+static void wp_tsync(Tailsitter *env) {
+    const TSModel *m = env->m;
+    int n = m->n_ref, cur = wp_tref_idx(env, 0), best = cur;
+    // only where the lap is flown fast: at a rest point (the podium, the hover
+    // tail) the nearest point is "stay here" and the teacher would never leave
+    const real *rc = m->ref_pva + 9 * cur;
+    if (rc[3] * rc[3] + rc[4] * rc[4] + rc[5] * rc[5] < 2.0 * 2.0) return;
+    real bd = 1e30;
+    int dlo = cur < 125 ? -cur : -125;     // never back across the lap's start
+    for (int d = dlo; d <= 250; d++) {
+        int k = ((cur + d) % n + n) % n;
+        const real *r = m->ref_pva + 9 * k;
+        real dd = (env->x[0] - r[0]) * (env->x[0] - r[0]) + (env->x[1] - r[1]) * (env->x[1] - r[1])
+                + (env->x[2] - r[2]) * (env->x[2] - r[2]);
+        if (dd < bd) { bd = dd; best = k; }
+    }
+    env->k0 = ((best - env->tick) % n + n) % n;
+}
+
+// the teacher's action -> plant input (about the planner's feedforward), and a
+// plant input -> each policy's action (for their previous-action inputs)
+static inline void wp_teacher_command(const Tailsitter *env, const float a[TS_ATN], real u[4]) {
+    const TSModel *m = env->m;
+    const real *uf = m->ref_u + 4 * wp_tref_idx(env, 0);
+    for (int s = 0; s < 2; s++) u[s] = ts_clip(uf[s] + ts_clip(a[s], -1, 1) * env->t_act_el, -m->emax, m->emax);
+    for (int s = 2; s < 4; s++) u[s] = ts_clip(uf[s] + ts_clip(a[s], -1, 1) * env->t_act_pwm, TS_PWM_MIN, 1.0);
+}
+static inline void wp_actions_of(const Tailsitter *env, const real u[4], float a_s[TS_ATN], float a_t[TS_ATN]) {
+    const TSModel *m = env->m;
+    const real *uf = m->ref_u + 4 * wp_tref_idx(env, 0);
+    for (int s = 0; s < 4; s++) {
+        real rs = s < 2 ? env->act_el : env->act_pwm, rt = s < 2 ? env->t_act_el : env->t_act_pwm;
+        a_s[s] = (float)ts_clip((u[s] - m->trim_u[s]) / rs, -1, 1);
+        a_t[s] = (float)ts_clip((u[s] - uf[s]) / rt, -1, 1);
+    }
+}
+
 // --- step ---------------------------------------------------------------------------
 
 // action -> plant input: about the hover trim (no feedforward: no planner)
@@ -371,25 +510,25 @@ static void ts_end_episode(Tailsitter *env, int crashed, int missed) {
 
 void c_reset(Tailsitter *env) { ts_reset(env); }
 
-void c_step(Tailsitter *env) {
+// one control period at plant input u; a is the action it came from (for the
+// action-rate cost and the previous-action input)
+static void wp_step_u(Tailsitter *env, const real u[4], const float a[TS_ATN]) {
     const WPSet *w = env->wp;
-    float a[TS_ATN];
     float da2 = 0.0f;
     for (int i = 0; i < TS_ATN; i++) {
-        float ai = env->actions[i];
-        if (!(ai == ai)) ai = 0.0f;
-        a[i] = ai < -1.0f ? -1.0f : (ai > 1.0f ? 1.0f : ai);
         float d = a[i] - env->prev_action[i];
         da2 += d * d;
     }
     real p0[3] = {env->x[0], env->x[1], env->x[2]};
     real d0 = dist3(p0, w->p[env->gate]);
-    real u[4];
-    ts_command(env, a, u);
+    env->ended = 0;
+    float a_s[TS_ATN], a_t[TS_ATN];
+    wp_actions_of(env, u, a_s, a_t);     // at this tick's reference sample
     ts_physics(env, u);
     env->tick++;
     env->env_steps += 1.0;
-    for (int i = 0; i < TS_ATN; i++) env->prev_action[i] = a[i];
+    for (int i = 0; i < TS_ATN; i++) { env->prev_action[i] = a[i]; env->t_prev_action[i] = a_t[i]; }
+    (void)a_s;
 
     const real *x = env->x;
     int g = env->gate;
@@ -438,11 +577,24 @@ void c_step(Tailsitter *env) {
     env->ret += rew;
     if (crashed || timeout) {
         env->terminals[0] = 1.0f;
+        env->ended = 1; env->last_crash = crashed; env->last_gates = env->gates; env->last_misses = env->misses;
         ts_end_episode(env, crashed, env->misses > 0);
         ts_reset(env);
         return;
     }
     ts_compute_obs(env);
+}
+
+void c_step(Tailsitter *env) {
+    float a[TS_ATN];
+    for (int i = 0; i < TS_ATN; i++) {
+        float ai = env->actions[i];
+        if (!(ai == ai)) ai = 0.0f;
+        a[i] = ai < -1.0f ? -1.0f : (ai > 1.0f ? 1.0f : ai);
+    }
+    real u[4];
+    ts_command(env, a, u);
+    wp_step_u(env, u, a);
 }
 
 void c_render(Tailsitter *env) { (void)env; }
@@ -459,6 +611,8 @@ static void ts_init(Tailsitter *env) {
     env->rng = s ? s : 1u;
     for (int i = 0; i < 8; i++) ts_rand(env);
     env->env_steps = 0;
+    env->t_act_el = 29.334247056394815f;
+    env->t_act_pwm = 0.4286837081424892f;
     ts_perturb_nominal(env->m, &env->d);
     ts_plant_init(&env->plant, env->m, &env->d);
 }
