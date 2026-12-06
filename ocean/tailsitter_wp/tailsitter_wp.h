@@ -62,6 +62,8 @@ typedef struct Tailsitter {
     float act_el, act_pwm;  // action range about the hover trim: deg, PWM
     int obs_noise;
     float noise_cap;
+    // wind (wind.h): 0 = the legacy ranges
+    float wind_steady_max, wind_vert_max, gust_std_max, gust_tau_min, gust_tau_max;
 
     // state
     const TSModel *m;
@@ -116,6 +118,8 @@ static inline real ts_logu(Tailsitter *env, real k, real f) {
 
 // --- randomization -------------------------------------------------------------------
 
+#include "../tailsitter/wind.h"
+
 static void ts_sample(Tailsitter *env) {
     const TSModel *m = env->m;
     real f = env->dr;
@@ -133,12 +137,10 @@ static void ts_sample(Tailsitter *env) {
     // open-circuit V per cell in [3.7, 4.2] at f = 1 (1S pack), the full pack at f = 0
     d->vfull = m->vfull + f * (ts_unif(env, 3.7, 4.2) - m->vfull);
     for (int i = 0; i < 3; i++) {
-        env->wind_mean[i] = f * ts_unif(env, -1.0, 1.0);
         d->f_ext[i] = f * ts_unif(env, -0.03, 0.03);
         d->m_ext[i] = f * ts_unif(env, -0.0008, 0.0008);
     }
-    env->gust_std = 0.5 * f;
-    env->gust_tau = 0.5;
+    ts_sample_wind(env, f);
     for (int i = 0; i < 3; i++) {
         env->gust[i] = env->gust_std * ts_normal(env);
         d->wind[i] = env->wind_mean[i] + env->gust[i];

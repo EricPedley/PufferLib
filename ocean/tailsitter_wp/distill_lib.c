@@ -14,7 +14,8 @@ static int N, g_sync = 1;
 
 void dl_set_sync(int on) { g_sync = on; }
 
-// cfg: dr_scale, p_start_zero, gate_radius, corridor, act_el, act_pwm, obs_noise, noise_cap, max_steps, seed
+// cfg: dr_scale, p_start_zero, gate_radius, corridor, act_el, act_pwm, obs_noise, noise_cap, max_steps, seed,
+//      wind_steady_max, wind_vert_max, gust_std_max, gust_tau_min, gust_tau_max (wind.h; 0 = legacy)
 int dl_init(int n, const char *path, const double *cfg) {
     setenv("TAILSITTER_DATA", path, 1);
     N = n;
@@ -36,6 +37,8 @@ int dl_init(int n, const char *path, const double *cfg) {
         e->p_start_zero = cfg[1]; e->gate_radius = e->gate_radius0 = cfg[2]; e->corridor = cfg[3];
         e->act_el = cfg[4]; e->act_pwm = cfg[5]; e->obs_noise = (int)cfg[6]; e->noise_cap = cfg[7];
         e->max_steps = (int)cfg[8];
+        e->wind_steady_max = cfg[10]; e->wind_vert_max = cfg[11]; e->gust_std_max = cfg[12];
+        e->gust_tau_min = cfg[13]; e->gust_tau_max = cfg[14];
         e->w_prog = 0.05; e->w_gate = 0.3; e->w_miss = 0.5; e->v_cap = 11.0;
         ts_init(e);
         ts_reset(e);

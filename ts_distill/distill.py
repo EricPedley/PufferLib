@@ -127,11 +127,18 @@ def main():
     ap.add_argument("--act-pwm", type=float, default=0.64)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--init", default=None, help="student weights to start from")
+    # wind (ocean/tailsitter/wind.h); --wind-steady 0 keeps the legacy ranges
+    ap.add_argument("--wind-steady", type=float, default=0.0, help="max steady horizontal wind, m/s")
+    ap.add_argument("--wind-vert", type=float, default=0.5)
+    ap.add_argument("--gust-max", type=float, default=0.5, help="max OU gust std per axis, m/s")
+    ap.add_argument("--tau-min", type=float, default=0.1)
+    ap.add_argument("--tau-max", type=float, default=0.6)
     ap.add_argument("--beta0", type=float, default=1.0)
     a = ap.parse_args()
     torch.manual_seed(a.seed)
     dev = torch.device("cuda")
-    cfg = [a.dr, 0.3, 1.0, 5.0, a.act_el, a.act_pwm, 1, 1.0, 5000, a.seed]
+    cfg = [a.dr, 0.3, 1.0, 5.0, a.act_el, a.act_pwm, 1, 1.0, 5000, a.seed,
+           a.wind_steady, a.wind_vert, a.gust_max, a.tau_min, a.tau_max]
     env = Envs(a.n, cfg)
     teacher = MinGRUPolicy(env.n_tobs, 4, 256, 2).to(dev)
     teacher.load_flat(np.fromfile(a.teacher, np.float32))

@@ -33,6 +33,11 @@ void my_init(Env *env, Dict *kwargs) {
     env->crash_penalty = KW(crash_penalty);
     env->obs_noise = (int)KW(obs_noise);
     env->noise_cap = KW(noise_cap);
+    env->wind_steady_max = KW(wind_steady_max);
+    env->wind_vert_max = KW(wind_vert_max);
+    env->gust_std_max = KW(gust_std_max);
+    env->gust_tau_min = KW(gust_tau_min);
+    env->gust_tau_max = KW(gust_tau_max);
     ts_init(env);
 }
 
