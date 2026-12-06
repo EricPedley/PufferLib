@@ -45,6 +45,7 @@ typedef struct Tailsitter {
     int substeps, max_steps;
     float dr_scale, dr_start, dr_ramp_steps;
     float p_start_zero, max_pos_err;
+    float ground;           // > 0: the lap is flown this high, below it is a crash (survival mode)
     float w_pos, pos_scale, w_vel, w_alive, w_rate, w_da, w_act, w_att, reward_scale, crash_penalty;
     float act_el, act_pwm;   // action range about the feedforward: deg, PWM
     int obs_noise;
@@ -344,7 +345,8 @@ void c_step(Tailsitter *env) {
     real om2 = x[10] * x[10] + x[11] * x[11] + x[12] * x[12];
     int finite = 1;
     for (int i = 0; i < TS_NX; i++) if (!isfinite(x[i])) finite = 0;
-    int crashed = !finite || e > env->max_pos_err || om2 > 30.0 * 30.0;
+    int crashed = !finite || e > env->max_pos_err || om2 > 30.0 * 30.0
+                || (env->ground > 0.0f && x[1] < -env->ground);
     int timeout = env->tick >= env->max_steps;
 
     real rew = env->reward_scale * (env->w_alive + env->w_pos * exp(-e / env->pos_scale) + env->w_vel * exp(-evn) + env->w_att * exp(-att / 0.3)

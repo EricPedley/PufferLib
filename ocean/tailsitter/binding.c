@@ -19,6 +19,7 @@ void my_init(Env *env, Dict *kwargs) {
     env->dr_ramp_steps = KW(dr_ramp_steps);
     env->p_start_zero = KW(p_start_zero);
     env->max_pos_err = KW(max_pos_err);
+    env->ground = KW(ground);
     env->w_pos = KW(w_pos);
     env->pos_scale = KW(pos_scale);
     env->w_vel = KW(w_vel);
