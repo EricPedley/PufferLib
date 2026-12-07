@@ -67,6 +67,8 @@ typedef struct Tailsitter {
     float noise_cap;        // sensor noise scale <= this (the dynamics may go wider)
     // wind (wind.h): wind_steady_max 0 = the legacy ranges
     float wind_steady_max, wind_vert_max, gust_std_max, gust_tau_min, gust_tau_max, wind_pow;
+    int wind_model;         // 0: the OU models above, 1: Dryden low-altitude (wind.h), scaled by height
+    float w20_max, wind_alt, gust_vref;   // Dryden: max wind 20 ft up; lap height if no ground; field speed
 
     // state
     const TSModel *m;
@@ -81,6 +83,7 @@ typedef struct Tailsitter {
     // control steps from now (gust == the k = 0 one)
     real gust_buf[TS_GUST_AHEAD][3];
     int gust_head;
+    real w20, wdir[2], h0, dry_T[3], dry[4];   // Dryden: this episode's W20, direction, lap height, filters
     real noise[5];          // gyro, att, pos, vel, rpm std (this episode)
     float prev_action[TS_ATN];
     real ground_ep;         // this episode's ground
@@ -170,17 +173,25 @@ static void ts_sample(Tailsitter *env) {
         d->m_ext[i] = f * ts_unif(env, -0.0008, 0.0008);
     }
     ts_sample_wind(env, f);
-    {
+    if (env->wind_model == 1) {
+        // stationary start: unit-variance lags (y2's variance is a T / (T + T) = 1/2 of y1's)
+        for (int c = 0; c < 2; c++) {
+            env->dry[2 * c] = ts_normal(env);
+            env->dry[2 * c + 1] = 0.5 * env->dry[2 * c] + 0.8660254037844386 * 0.5773502691896258 * ts_normal(env);
+        }
+        real z[3] = {ts_normal(env), 0.0, 0.0};
+        ts_dryden_next(env, z, env->gust_buf[0]);
+        for (int k = 1; k < TS_GUST_AHEAD; k++) ts_dryden_next(env, env->gust_buf[k - 1], env->gust_buf[k]);
+        env->gust_head = 0;
+    } else {
         real ag = exp(-m->ctrl_dt / env->gust_tau), sg = env->gust_std * sqrt(1 - ag * ag);
         for (int i = 0; i < 3; i++) env->gust_buf[0][i] = env->gust_std * ts_normal(env);
         for (int k = 1; k < TS_GUST_AHEAD; k++)
             for (int i = 0; i < 3; i++) env->gust_buf[k][i] = ag * env->gust_buf[k - 1][i] + sg * ts_normal(env);
         env->gust_head = 0;
     }
-    for (int i = 0; i < 3; i++) {
-        env->gust[i] = env->gust_buf[0][i];
-        d->wind[i] = env->wind_mean[i] + env->gust[i];
-    }
+    for (int i = 0; i < 3; i++) env->gust[i] = env->gust_buf[0][i];
+    ts_wind_world(env, env->gust, 0.0, d->wind);
     real delay = m->esc_delay + f * (ts_unif(env, 0.001, 0.004) - m->esc_delay);
     real sim_dt = m->ctrl_dt / env->substeps;
     env->nd = (int)lround(delay / sim_dt);
@@ -199,8 +210,8 @@ static void ts_reset(Tailsitter *env) {
     real ramp = env->dr_ramp_steps > 0 ? env->env_steps / env->dr_ramp_steps : 1.0;
     if (ramp > 1.0) ramp = 1.0;
     env->dr = env->dr_scale * (env->dr_start + (1.0 - env->dr_start) * ramp);
-    ts_sample(env);
     env->ground_ep = env->ground_max > env->ground ? ts_unif(env, env->ground, env->ground_max) : env->ground;
+    ts_sample(env);
     env->tick = 0;
     if (ts_unif(env, 0, 1) < env->p_start_zero) {
         // the benchmark's start: the trim turned to the lap's heading, at the reference
@@ -317,7 +328,8 @@ static void ts_compute_obs(Tailsitter *env) {
     static const int wahead[4] = {0, 62, 125, 250};
     for (int a = 0; a < 4; a++) {
         const real *gk = env->gust_buf[(env->gust_head + wahead[a]) % TS_GUST_AHEAD];
-        real ww[3] = {env->wind_mean[0] + gk[0], env->wind_mean[1] + gk[1], env->wind_mean[2] + gk[2]};
+        real ww[3];
+        ts_wind_world(env, gk, x[1], ww);         // (Dryden: at the current height)
         for (int i = 0; i < 3; i++) bi[i] = R[0][i] * ww[0] + R[1][i] * ww[1] + R[2][i] * ww[2];
         for (int i = 0; i < 3; i++) o[j++] = (float)(bi[i] / 5.0);
     }
@@ -338,14 +350,16 @@ static inline void ts_command(const Tailsitter *env, const float a[TS_ATN], real
 // TS_GUST_AHEAD steps ahead (the oracle observation reads the future)
 static void ts_gust_advance(Tailsitter *env) {
     real cdt = env->m->ctrl_dt;
-    real ag = exp(-cdt / env->gust_tau), sg = env->gust_std * sqrt(1 - ag * ag);
     int last = (env->gust_head + TS_GUST_AHEAD - 1) % TS_GUST_AHEAD, h = env->gust_head;
-    for (int i = 0; i < 3; i++) env->gust_buf[h][i] = ag * env->gust_buf[last][i] + sg * ts_normal(env);
-    env->gust_head = (h + 1) % TS_GUST_AHEAD;
-    for (int i = 0; i < 3; i++) {
-        env->gust[i] = env->gust_buf[env->gust_head][i];
-        env->plant.wind[i] = env->wind_mean[i] + env->gust[i];
+    if (env->wind_model == 1) {
+        ts_dryden_next(env, env->gust_buf[last], env->gust_buf[h]);
+    } else {
+        real ag = exp(-cdt / env->gust_tau), sg = env->gust_std * sqrt(1 - ag * ag);
+        for (int i = 0; i < 3; i++) env->gust_buf[h][i] = ag * env->gust_buf[last][i] + sg * ts_normal(env);
     }
+    env->gust_head = (h + 1) % TS_GUST_AHEAD;
+    for (int i = 0; i < 3; i++) env->gust[i] = env->gust_buf[env->gust_head][i];
+    ts_wind_world(env, env->gust, env->x[1], env->plant.wind);
 }
 
 // a substep's plant input: the elevons as commanded, the PWM the ESC sees (the

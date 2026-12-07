@@ -78,6 +78,10 @@ void puf_init(Env* env, Dict* kwargs) {
     t->gust_tau_min = dict_get(kwargs, "gust_tau_min");
     t->gust_tau_max = dict_get(kwargs, "gust_tau_max");
     t->wind_pow = dict_get(kwargs, "wind_pow");
+    t->wind_model = (int)dict_get(kwargs, "wind_model");
+    t->w20_max = dict_get(kwargs, "w20_max");
+    t->wind_alt = dict_get(kwargs, "wind_alt");
+    t->gust_vref = dict_get(kwargs, "gust_vref");
     t->rng = env->rng;
     ts_init(t);
 }
