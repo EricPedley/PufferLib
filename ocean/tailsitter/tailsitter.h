@@ -76,6 +76,7 @@ void puf_init(Env* env, Dict* kwargs) {
     t->gust_std_max = dict_get(kwargs, "gust_std_max");
     t->gust_tau_min = dict_get(kwargs, "gust_tau_min");
     t->gust_tau_max = dict_get(kwargs, "gust_tau_max");
+    t->wind_pow = dict_get(kwargs, "wind_pow");
     t->rng = env->rng;
     ts_init(t);
 }

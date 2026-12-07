@@ -87,6 +87,7 @@ static void ts_configure(Env* t, Dict* kwargs) {
     t->gust_std_max = dict_get(kwargs, "gust_std_max");
     t->gust_tau_min = dict_get(kwargs, "gust_tau_min");
     t->gust_tau_max = dict_get(kwargs, "gust_tau_max");
+    t->wind_pow = dict_get(kwargs, "wind_pow");
 }
 
 __global__ void ts_kreset(Env* envs, obs_t* observations, float* rewards, float* terminals, int n) {

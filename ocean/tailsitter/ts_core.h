@@ -63,9 +63,9 @@ typedef struct Tailsitter {
     float w_pos, pos_scale, w_vel, w_alive, w_rate, w_da, w_act, w_att, reward_scale, crash_penalty;
     float act_el, act_pwm;   // action range about the feedforward: deg, PWM
     int obs_noise;
-    float noise_cap;
-    // wind (wind.h): 0 = the legacy ranges
-    float wind_steady_max, wind_vert_max, gust_std_max, gust_tau_min, gust_tau_max;        // sensor noise scale <= this (the dynamics may go wider)
+    float noise_cap;        // sensor noise scale <= this (the dynamics may go wider)
+    // wind (wind.h): wind_steady_max 0 = the legacy ranges
+    float wind_steady_max, wind_vert_max, gust_std_max, gust_tau_min, gust_tau_max, wind_pow;
 
     // state
     const TSModel *m;

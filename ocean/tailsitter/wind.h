@@ -19,10 +19,12 @@ static void ts_sample_wind(Tailsitter *env, real f) {
         env->gust_tau = 0.5;
         return;
     }
-    real s = f * ts_unif(env, 0.0, env->wind_steady_max), th = ts_unif(env, 0.0, 2.0 * TS_PI);
+    // wind_pow < 1 draws the strong end more often (U^p of the range)
+    real pw = env->wind_pow > 0.0f ? env->wind_pow : 1.0f;
+    real s = f * env->wind_steady_max * pow(ts_unif(env, 0.0, 1.0), pw), th = ts_unif(env, 0.0, 2.0 * TS_PI);
     env->wind_mean[0] = s * cos(th);
     env->wind_mean[1] = f * ts_unif(env, -env->wind_vert_max, env->wind_vert_max);
     env->wind_mean[2] = s * sin(th);
-    env->gust_std = f * ts_unif(env, 0.0, env->gust_std_max);
+    env->gust_std = f * env->gust_std_max * pow(ts_unif(env, 0.0, 1.0), pw);
     env->gust_tau = ts_unif(env, env->gust_tau_min, env->gust_tau_max);
 }
