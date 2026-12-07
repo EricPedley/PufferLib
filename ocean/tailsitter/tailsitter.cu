@@ -12,14 +12,20 @@
 typedef float obs_t;
 #include "pufferenv.h"
 #include "tailsitter_gpu.cuh"
+#ifdef TS_AERO_V1
 #include "aero_warp.cuh"
+#else
+#include "aero_warp2.cuh"
+#endif
 
 #define OBS_SIZE TS_OBS
 #define NUM_ATNS TS_ATN
 #define ACT_SIZES {1, 1, 1, 1}
 #define PUF_STEPS_PER_SEC 250
 #define TS_BLOCK 128
-#define TS_WARPS 4                 // airframes per block in the warp kernel
+#ifndef TS_WARPS
+#define TS_WARPS 8                 // airframes per block in the warp kernel
+#endif
 
 static struct {
     Env* envs;

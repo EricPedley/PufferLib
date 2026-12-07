@@ -2580,9 +2580,23 @@ void run_sweep(Ini* ini, const char* exe_path) {
     space->cost_idx = -1;
     space->optimize_direction = direction;
     int n_params = 0;
+    // [sweep] only = section.key, ... : sweep just these (default.ini's spaces
+    // otherwise all apply -- e.g. policy sizes, which a warm start cannot change)
+    const char* only = NULL;
+    for (int i = 0; i < ini->num_sections; i++) {
+        if (strcmp(ini->sections[i].name, "sweep") == 0) {
+            DictItem* it = dict_find(&ini->sections[i], "only");
+            if (it != NULL && it->str != NULL && strcmp(it->str, "None") != 0) {
+                only = it->str;
+            }
+        }
+    }
     for (int i = 0; i < ini->num_sections; i++) {
         Dict* dict = &ini->sections[i];
         if (strncmp(dict->name, "sweep.", 6) != 0) {
+            continue;
+        }
+        if (only != NULL && strstr(only, dict->name + 6) == NULL) {
             continue;
         }
         const char* path = dict->name + 6;
