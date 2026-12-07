@@ -33,6 +33,7 @@
 #define TS_DELAY_MAX 32
 #define TS_PWM_MIN 0.05
 
+typedef struct Log Log;      // (pufferenv.h has it too; a repeated typedef is fine in C11 and C++)
 struct Log {
     float perf;             // = score (5.0's sweep metric)
     float episode_return;
@@ -58,6 +59,7 @@ typedef struct Tailsitter {
     float dr_scale, dr_start, dr_ramp_steps;
     float p_start_zero, max_pos_err;
     float ground;           // > 0: the lap is flown this high, below it is a crash (survival mode)
+    int ref_sync;           // 1: re-phase the reference to the nearest point of the lap (path following)
     float w_pos, pos_scale, w_vel, w_alive, w_rate, w_da, w_act, w_att, reward_scale, crash_penalty;
     float act_el, act_pwm;   // action range about the feedforward: deg, PWM
     int obs_noise;
@@ -117,6 +119,28 @@ static inline int ts_ref_idx(const Tailsitter *env, int ahead) {
 }
 static inline const real *ts_ref(const Tailsitter *env, int ahead) {
     return env->m->ref_pva + 9 * ts_ref_idx(env, ahead);
+}
+
+// path following: re-phase the reference to the nearest point of the planned lap
+// (searched -0.24 .. +1 s about its phase), where the lap is flown faster than
+// 2 m/s -- the reference then waits for an airframe a headwind holds back
+// instead of running away from it; at the rest points (the podium, the hover
+// tail) the clock runs, or the nearest point would be "stay here"
+static void ts_ref_sync(Tailsitter *env) {
+    const TSModel *m = env->m;
+    int n = m->n_ref, cur = ts_ref_idx(env, 0), best = cur;
+    const real *rc = m->ref_pva + 9 * cur;
+    if (rc[3] * rc[3] + rc[4] * rc[4] + rc[5] * rc[5] < 2.0 * 2.0) return;
+    real bd = 1e30;
+    int dlo = cur < 60 ? -cur : -60;
+    for (int d = dlo; d <= 250; d++) {
+        int k = (cur + d) % n;
+        const real *r = m->ref_pva + 9 * k;
+        real dd = (env->x[0] - r[0]) * (env->x[0] - r[0]) + (env->x[1] - r[1]) * (env->x[1] - r[1])
+                + (env->x[2] - r[2]) * (env->x[2] - r[2]);
+        if (dd < bd) { bd = dd; best = k; }
+    }
+    env->k0 = ((best - env->tick) % n + n) % n;
 }
 
 // --- reset --------------------------------------------------------------------------
@@ -379,6 +403,7 @@ static void ts_step_end(Tailsitter *env, const float a[TS_ATN], float da2, float
     env->tick++;
     env->env_steps += 1.0;
     for (int i = 0; i < TS_ATN; i++) env->prev_action[i] = a[i];
+    if (env->ref_sync) ts_ref_sync(env);
 
     const real *x = env->x, *r = ts_ref(env, 0);
     real ep[3] = {x[0] - r[0], x[1] - r[1], x[2] - r[2]};
