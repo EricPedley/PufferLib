@@ -3032,6 +3032,15 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
     }
 
     PuffeRL* pufferl = create_pufferl(ini, ctx);
+    {
+        // fine-tune: start from base.load_model_path when given
+        char init_buf[4096];
+        const char* init_path = puf_checkpoint_path_key(ini, "load_model_path", init_buf, sizeof(init_buf));
+        if (init_path) {
+            pufferl_load_policy(pufferl, 0, init_path);
+            printf("Loaded weights from %s\n", init_path);
+        }
+    }
     Selfplay selfplay = {0};
     if (use_selfplay) {
         char initial_checkpoint[4096];

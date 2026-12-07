@@ -237,7 +237,7 @@ if [ -n "$DEBUG" ] || [ "$MODE" = "local" ]; then
 else
 # No -DNDEBUG: keep assert() active (train/sweep fail-fast with messages).
     CLANG_OPT=(-O2 "${CLANG_WARN[@]}" "${SIMD_FLAGS[@]}")
-    NVCC_OPT="-O2 --threads 0"
+    NVCC_OPT="${NVCC_OPT_LEVEL:--O2} --threads 0"
     LINK_OPT="-O2"
 fi
 # Dashboard / cache / trailer: compile SRC_FILE only (not puffercpu / CUDA / obs_t).

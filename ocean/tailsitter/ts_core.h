@@ -1,0 +1,445 @@
+// (PufferLib 5.0 copy of ocean/tailsitter/tailsitter.h from the 4.0 port,
+// ~/code/PufferLib-tailsitter: the env proper; tailsitter.h wraps it in the
+// 5.0 API.  Log gains `perf`, the sweep metric.)
+//
+// Tailsitter: track the oblong figure-eight (hover lobe, transition to
+// wing-borne flight, an 11 m/s turn, transition back) under domain
+// randomization of the model and the disturbances, with a recurrent policy.
+//
+// Plant: plant.h, a port of flap_simulation's JAX plant, held to it by
+// sim/rl/puffer/check_c.py.  Data (wing lattice, reference lap, FlatINDI's
+// nominal flight of it as start states): sim/rl/puffer/export.py.
+// Physics at ctrl_dt / substeps (2 kHz by default: FlatINDI flies the lap the
+// same at 1, 2 and 8 kHz), with the ESC transport delay; the policy at 250 Hz.
+// The robustness benchmark against FlatINDI is sim/rl/puffer/bench.py.
+#pragma once
+
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "plant.h"
+
+// TS_WIND_OBS (compile flag): the oracle wind observation -- the wind now and
+// 0.25 / 0.5 / 1 s ahead, body frame (12 more)
+#ifdef TS_WIND_OBS
+#define TS_OBS 64
+#else
+#define TS_OBS 52
+#endif
+#define TS_GUST_AHEAD 256      // control steps of the gust kept ahead (> 1 s)
+#define TS_ATN 4
+#define TS_DELAY_MAX 32
+#define TS_PWM_MIN 0.05
+
+struct Log {
+    float perf;             // = score (5.0's sweep metric)
+    float episode_return;
+    float episode_length;
+    float crash;
+    float survived;
+    float rms_err;          // per episode, over what was flown
+    float rms_err_survived; // the same, summed over survivors only
+    float max_err;
+    float score;
+    float dr;
+    float n;
+};
+
+typedef struct Tailsitter {
+    float *observations, *actions, *rewards, *terminals;
+    int num_agents;
+    Log log;
+    unsigned int rng;
+
+    // config
+    int substeps, max_steps;
+    float dr_scale, dr_start, dr_ramp_steps;
+    float p_start_zero, max_pos_err;
+    float ground;           // > 0: the lap is flown this high, below it is a crash (survival mode)
+    float w_pos, pos_scale, w_vel, w_alive, w_rate, w_da, w_act, w_att, reward_scale, crash_penalty;
+    float act_el, act_pwm;   // action range about the feedforward: deg, PWM
+    int obs_noise;
+    float noise_cap;
+    // wind (wind.h): 0 = the legacy ranges
+    float wind_steady_max, wind_vert_max, gust_std_max, gust_tau_min, gust_tau_max;        // sensor noise scale <= this (the dynamics may go wider)
+
+    // state
+    const TSModel *m;
+    TSPlant plant;
+    TSPerturb d;
+    real x[TS_NX];
+    real pwm_buf[TS_DELAY_MAX][2];
+    int nd, buf_head;
+    int k0, tick;
+    real wind_mean[3], gust[3], gust_std, gust_tau;
+    // the gust's future: gust_buf[(gust_head + k) % TS_GUST_AHEAD] acts k
+    // control steps from now (gust == the k = 0 one)
+    real gust_buf[TS_GUST_AHEAD][3];
+    int gust_head;
+    real noise[5];          // gyro, att, pos, vel, rpm std (this episode)
+    float prev_action[TS_ATN];
+    real eint[3];           // leaky integral of the (measured) position error, world, m s
+    double env_steps;
+    float dr;               // this episode's randomization scale
+    // episode stats
+    double sum_e2, max_e, ret;
+} Tailsitter;
+
+static TSModel *g_ts_model = NULL;
+
+// --- rng ----------------------------------------------------------------------------
+
+static inline uint32_t ts_rand(Tailsitter *env) {
+    uint32_t x = env->rng;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    env->rng = x;
+    return x;
+}
+static inline real ts_unif(Tailsitter *env, real a, real b) {
+    return a + (b - a) * ((ts_rand(env) >> 8) * (1.0 / 16777216.0));
+}
+static inline real ts_normal(Tailsitter *env) {
+    real u1 = ts_unif(env, 1e-7, 1.0), u2 = ts_unif(env, 0.0, 1.0);
+    return sqrt(-2.0 * log(u1)) * cos(2.0 * TS_PI * u2);
+}
+// log-uniform in [1/k^f, k^f]
+static inline real ts_logu(Tailsitter *env, real k, real f) {
+    real l = log(k) * f;
+    return exp(ts_unif(env, -l, l));
+}
+
+// --- reference ---------------------------------------------------------------------
+
+static inline int ts_ref_idx(const Tailsitter *env, int ahead) {
+    return (env->k0 + env->tick + ahead) % env->m->n_ref;
+}
+static inline const real *ts_ref(const Tailsitter *env, int ahead) {
+    return env->m->ref_pva + 9 * ts_ref_idx(env, ahead);
+}
+
+// --- reset --------------------------------------------------------------------------
+
+#include "wind.h"
+
+static void ts_sample(Tailsitter *env) {
+    const TSModel *m = env->m;
+    real f = env->dr;
+    TSPerturb *d = &env->d;
+    d->mass = ts_logu(env, 1.10, f);
+    for (int i = 0; i < 3; i++) d->inertia[i] = ts_logu(env, 1.25, f);
+    d->thrust = ts_logu(env, 1.05, f);
+    d->servo_tau = ts_logu(env, 1.5, f);
+    d->servo_rate = ts_logu(env, 1.3, f);
+    d->kv = ts_logu(env, 1.05, f);
+    d->motor_r = ts_logu(env, 1.2, f);
+    d->prop_inertia = ts_logu(env, 1.3, f);
+    d->elevon = ts_logu(env, 1.3, f);
+    d->bat_r = ts_logu(env, 1.5, f);
+    // open-circuit V per cell in [3.7, 4.2] at f = 1 (1S pack), the full pack at f = 0
+    d->vfull = m->vfull + f * (ts_unif(env, 3.7, 4.2) - m->vfull);
+    for (int i = 0; i < 3; i++) {
+        d->f_ext[i] = f * ts_unif(env, -0.03, 0.03);
+        d->m_ext[i] = f * ts_unif(env, -0.0008, 0.0008);
+    }
+    ts_sample_wind(env, f);
+    {
+        real ag = exp(-m->ctrl_dt / env->gust_tau), sg = env->gust_std * sqrt(1 - ag * ag);
+        for (int i = 0; i < 3; i++) env->gust_buf[0][i] = env->gust_std * ts_normal(env);
+        for (int k = 1; k < TS_GUST_AHEAD; k++)
+            for (int i = 0; i < 3; i++) env->gust_buf[k][i] = ag * env->gust_buf[k - 1][i] + sg * ts_normal(env);
+        env->gust_head = 0;
+    }
+    for (int i = 0; i < 3; i++) {
+        env->gust[i] = env->gust_buf[0][i];
+        d->wind[i] = env->wind_mean[i] + env->gust[i];
+    }
+    real delay = m->esc_delay + f * (ts_unif(env, 0.001, 0.004) - m->esc_delay);
+    real sim_dt = m->ctrl_dt / env->substeps;
+    env->nd = (int)lround(delay / sim_dt);
+    if (env->nd < 1) env->nd = 1;
+    if (env->nd > TS_DELAY_MAX - 1) env->nd = TS_DELAY_MAX - 1;
+    real nf = env->obs_noise ? (f < env->noise_cap ? f : env->noise_cap) : 0.0;
+    env->noise[0] = 0.05 * nf; env->noise[1] = 0.01 * nf; env->noise[2] = 0.02 * nf;
+    env->noise[3] = 0.05 * nf; env->noise[4] = 200.0 * nf;
+    ts_plant_init(&env->plant, m, d);
+}
+
+static void ts_compute_obs(Tailsitter *env);
+
+static void ts_reset(Tailsitter *env) {
+    const TSModel *m = env->m;
+    real ramp = env->dr_ramp_steps > 0 ? env->env_steps / env->dr_ramp_steps : 1.0;
+    if (ramp > 1.0) ramp = 1.0;
+    env->dr = env->dr_scale * (env->dr_start + (1.0 - env->dr_start) * ramp);
+    ts_sample(env);
+    env->tick = 0;
+    if (ts_unif(env, 0, 1) < env->p_start_zero) {
+        // the benchmark's start: the trim turned to the lap's heading, at the reference
+        env->k0 = 0;
+        memcpy(env->x, m->start_x, sizeof(real) * TS_NX);
+        const real *r = m->ref_pva;
+        for (int i = 0; i < 3; i++) { env->x[i] = r[i]; env->x[3 + i] = r[3 + i]; }
+    } else {
+        env->k0 = (int)(ts_rand(env) % (uint32_t)m->n_ref);
+        memcpy(env->x, m->ref_X + TS_NX * env->k0, sizeof(real) * TS_NX);
+        const real *r = m->ref_pva + 9 * env->k0;
+        for (int i = 0; i < 3; i++) {
+            env->x[i] = r[i] + ts_unif(env, -0.3, 0.3);
+            env->x[3 + i] += ts_unif(env, -0.3, 0.3);
+            env->x[10 + i] += ts_unif(env, -0.3, 0.3);
+        }
+        // a random small rotation (up to ~6 deg)
+        real ax[3] = {ts_normal(env), ts_normal(env), ts_normal(env)};
+        real an = sqrt(ts_dot(ax, ax)) + 1e-9, ang = ts_unif(env, 0, 0.1);
+        real dq[4] = {cos(ang / 2), sin(ang / 2) * ax[0] / an, sin(ang / 2) * ax[1] / an, sin(ang / 2) * ax[2] / an};
+        real q[4];
+        ts_qmul(env->x + 6, dq, q);
+        memcpy(env->x + 6, q, sizeof(q));
+    }
+    for (int i = 0; i < TS_DELAY_MAX; i++) { env->pwm_buf[i][0] = env->x[17]; env->pwm_buf[i][1] = env->x[18]; }
+    env->buf_head = 0;
+    // the previous action: the trim's (a = 0)
+    for (int i = 0; i < TS_ATN; i++) env->prev_action[i] = 0.0f;
+    env->eint[0] = env->eint[1] = env->eint[2] = 0.0;
+    env->sum_e2 = 0; env->max_e = 0; env->ret = 0;
+    ts_compute_obs(env);
+}
+
+// --- observation ------------------------------------------------------------------
+
+static void ts_compute_obs(Tailsitter *env) {
+    const TSModel *m = env->m;
+    const real *x = env->x;
+    float *o = env->observations;
+    const real *r = ts_ref(env, 0);
+    real R[3][3];
+    ts_qrot(x + 6, R);
+    if (env->noise[1] > 0) {
+        // attitude noise as a small body rotation
+        real th[3] = {env->noise[1] * ts_normal(env), env->noise[1] * ts_normal(env), env->noise[1] * ts_normal(env)};
+        real an = sqrt(ts_dot(th, th)) + 1e-12;
+        real dq[4] = {cos(an / 2), sin(an / 2) * th[0] / an, sin(an / 2) * th[1] / an, sin(an / 2) * th[2] / an}, Rd[3][3], Rn[3][3];
+        ts_qrot(dq, Rd);
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 3; j++) Rn[i][j] = R[i][0] * Rd[0][j] + R[i][1] * Rd[1][j] + R[i][2] * Rd[2][j];
+        memcpy(R, Rn, sizeof(R));
+    }
+    real p[3], v[3], om[3];
+    for (int i = 0; i < 3; i++) {
+        p[i] = x[i] + env->noise[2] * ts_normal(env);
+        v[i] = x[3 + i] + env->noise[3] * ts_normal(env);
+        om[i] = x[10 + i] + env->noise[0] * ts_normal(env);
+    }
+    // everything in the (measured) body frame: a tailsitter's response to a
+    // world-frame error flips between hover and wing-borne flight
+#define TS_BODY(vw, out) do { for (int _i = 0; _i < 3; _i++) \
+        (out)[_i] = R[0][_i] * (vw)[0] + R[1][_i] * (vw)[1] + R[2][_i] * (vw)[2]; } while (0)
+    int j = 0;
+    real w[3], bv[3];
+    for (int i = 0; i < 3; i++) w[i] = ts_clip(p[i] - r[i], -3, 3);
+    TS_BODY(w, bv);
+    for (int i = 0; i < 3; i++) o[j++] = (float)bv[i];
+    for (int i = 0; i < 3; i++) w[i] = ts_clip((v[i] - r[3 + i]) / 2.0, -5, 5);
+    TS_BODY(w, bv);
+    for (int i = 0; i < 3; i++) o[j++] = (float)bv[i];
+    for (int i = 0; i < 3; i++) w[i] = r[3 + i] / 10.0;
+    TS_BODY(w, bv);
+    for (int i = 0; i < 3; i++) o[j++] = (float)bv[i];
+    for (int i = 0; i < 3; i++) w[i] = r[6 + i] / 10.0;
+    TS_BODY(w, bv);
+    for (int i = 0; i < 3; i++) o[j++] = (float)bv[i];
+    static const int ahead[3] = {50, 125, 250};
+    for (int a = 0; a < 3; a++) {
+        const real *ra = ts_ref(env, ahead[a]);
+        for (int i = 0; i < 3; i++) w[i] = ts_clip((ra[i] - p[i]) / 5.0, -3, 3);
+        TS_BODY(w, bv);
+        for (int i = 0; i < 3; i++) o[j++] = (float)bv[i];
+    }
+    // gravity's direction (world up) in the body, and the world-frame
+    // attitude (heading matters: the lap is fixed in the world)
+    for (int a = 0; a < 3; a++) o[j++] = (float)R[1][a];
+    for (int a = 0; a < 3; a++)
+        for (int b = 0; b < 3; b++) if (a != 1) o[j++] = (float)R[a][b];
+    const real *Rr = m->ref_R + 9 * ts_ref_idx(env, 0);
+    for (int c = 0; c < 3; c += 2) {      // the reference nose and belly, in the body
+        real rc[3] = {Rr[c], Rr[3 + c], Rr[6 + c]};
+        TS_BODY(rc, bv);
+        for (int i = 0; i < 3; i++) o[j++] = (float)bv[i];
+    }
+#undef TS_BODY
+    for (int i = 0; i < 3; i++) o[j++] = (float)ts_clip(om[i] / 5.0, -5, 5);
+    for (int s = 0; s < 2; s++)
+        o[j++] = (float)((x[15 + s] + env->noise[4] * ts_normal(env) - m->trim_x[15 + s]) / 1e4);
+    for (int i = 0; i < TS_ATN; i++) o[j++] = env->prev_action[i];
+    const real *uf = m->ref_u + 4 * ts_ref_idx(env, 0);
+    o[j++] = (float)(uf[0] / 30.0); o[j++] = (float)(uf[1] / 30.0);
+    o[j++] = (float)((uf[2] - 0.5) * 2.0); o[j++] = (float)((uf[3] - 0.5) * 2.0);
+    // the leaky integral of the position error (tau 2 s, |.| <= 1 m s), in the
+    // body: the steady force / torque / wind a feedback-only law leaves as an offset
+    real lk = exp(-m->ctrl_dt / 2.0), bi[3], wi[3];
+    for (int i = 0; i < 3; i++) {
+        env->eint[i] = ts_clip(env->eint[i] * lk + (p[i] - r[i]) * m->ctrl_dt, -1.0, 1.0);
+        wi[i] = env->eint[i];
+    }
+    for (int i = 0; i < 3; i++) bi[i] = R[0][i] * wi[0] + R[1][i] * wi[1] + R[2][i] * wi[2];
+    for (int i = 0; i < 3; i++) o[j++] = (float)(bi[i] * 2.0);
+#ifdef TS_WIND_OBS
+    // the oracle: the wind now and ahead, body frame, /5 m/s
+    static const int wahead[4] = {0, 62, 125, 250};
+    for (int a = 0; a < 4; a++) {
+        const real *gk = env->gust_buf[(env->gust_head + wahead[a]) % TS_GUST_AHEAD];
+        real ww[3] = {env->wind_mean[0] + gk[0], env->wind_mean[1] + gk[1], env->wind_mean[2] + gk[2]};
+        for (int i = 0; i < 3; i++) bi[i] = R[0][i] * ww[0] + R[1][i] * ww[1] + R[2][i] * ww[2];
+        for (int i = 0; i < 3; i++) o[j++] = (float)(bi[i] / 5.0);
+    }
+#endif
+}
+
+// --- step ---------------------------------------------------------------------------
+
+// action -> plant input: about the planner's feedforward at this reference sample
+static inline void ts_command(const Tailsitter *env, const float a[TS_ATN], real u[4]) {
+    const TSModel *m = env->m;
+    const real *uf = m->ref_u + 4 * ts_ref_idx(env, 0);
+    for (int s = 0; s < 2; s++) u[s] = ts_clip(uf[s] + a[s] * env->act_el, -m->emax, m->emax);
+    for (int s = 2; s < 4; s++) u[s] = ts_clip(uf[s] + a[s] * env->act_pwm, TS_PWM_MIN, 1.0);
+}
+
+// the gust: an OU process sampled once per control period, kept
+// TS_GUST_AHEAD steps ahead (the oracle observation reads the future)
+static void ts_gust_advance(Tailsitter *env) {
+    real cdt = env->m->ctrl_dt;
+    real ag = exp(-cdt / env->gust_tau), sg = env->gust_std * sqrt(1 - ag * ag);
+    int last = (env->gust_head + TS_GUST_AHEAD - 1) % TS_GUST_AHEAD, h = env->gust_head;
+    for (int i = 0; i < 3; i++) env->gust_buf[h][i] = ag * env->gust_buf[last][i] + sg * ts_normal(env);
+    env->gust_head = (h + 1) % TS_GUST_AHEAD;
+    for (int i = 0; i < 3; i++) {
+        env->gust[i] = env->gust_buf[env->gust_head][i];
+        env->plant.wind[i] = env->wind_mean[i] + env->gust[i];
+    }
+}
+
+// a substep's plant input: the elevons as commanded, the PWM the ESC sees (the
+// ring of length nd: the one sent nd substeps ago)
+static void ts_substep_input(Tailsitter *env, const real u[4], real now[4]) {
+    int h = env->buf_head;
+    now[0] = u[0]; now[1] = u[1]; now[2] = env->pwm_buf[h][0]; now[3] = env->pwm_buf[h][1];
+    env->pwm_buf[h][0] = u[2];
+    env->pwm_buf[h][1] = u[3];
+    env->buf_head = (h + 1) % env->nd;
+}
+
+static void ts_physics(Tailsitter *env, const real u[4]) {
+    real dt = env->m->ctrl_dt / env->substeps;
+    ts_gust_advance(env);
+    for (int s = 0; s < env->substeps; s++) {
+        real now[4];
+        ts_substep_input(env, u, now);
+        ts_step(&env->plant, env->x, now, dt);
+    }
+}
+
+static void ts_end_episode(Tailsitter *env, int crashed) {
+    Log *l = &env->log;
+    real rms = sqrt(env->sum_e2 / (env->tick > 0 ? env->tick : 1));
+    l->episode_return += env->ret;
+    l->episode_length += env->tick;
+    l->crash += crashed;
+    l->survived += !crashed;
+    l->rms_err += rms;
+    if (!crashed) l->rms_err_survived += rms;
+    l->max_err += env->max_e;
+    // the sweep's objective: surviving first, tracking as the tiebreak
+    l->score += (crashed ? 0.0f : 1.0f) - 0.2f * (float)fmin(rms, 2.0);
+    l->perf += (crashed ? 0.0f : 1.0f) - 0.2f * (float)fmin(rms, 2.0);
+    l->dr += env->dr;
+    l->n += 1.0f;
+}
+
+void c_reset(Tailsitter *env) { ts_reset(env); }
+
+// c_step in two halves around the physics (the GPU runs the physics with a warp)
+static void ts_step_begin(Tailsitter *env, float a[TS_ATN], float *da2, float *a2, real u[4]) {
+    *da2 = 0.0f; *a2 = 0.0f;
+    for (int i = 0; i < TS_ATN; i++) {
+        float ai = env->actions[i];
+        if (!(ai == ai)) ai = 0.0f;
+        a[i] = ai < -1.0f ? -1.0f : (ai > 1.0f ? 1.0f : ai);
+        float d = a[i] - env->prev_action[i];
+        *da2 += d * d;
+        *a2 += a[i] * a[i];
+    }
+    ts_command(env, a, u);
+}
+
+static void ts_step_end(Tailsitter *env, const float a[TS_ATN], float da2, float a2) {
+    const TSModel *m = env->m;
+    env->tick++;
+    env->env_steps += 1.0;
+    for (int i = 0; i < TS_ATN; i++) env->prev_action[i] = a[i];
+
+    const real *x = env->x, *r = ts_ref(env, 0);
+    real ep[3] = {x[0] - r[0], x[1] - r[1], x[2] - r[2]};
+    real ev[3] = {x[3] - r[3], x[4] - r[4], x[5] - r[5]};
+    // attitude: the angle between the nose and the flatness nose, and the belly and its
+    real Rb[3][3];
+    ts_qrot(x + 6, Rb);
+    const real *Rr = m->ref_R + 9 * ts_ref_idx(env, 0);
+    real cn = Rb[0][0] * Rr[0] + Rb[1][0] * Rr[3] + Rb[2][0] * Rr[6];
+    real cz = Rb[0][2] * Rr[2] + Rb[1][2] * Rr[5] + Rb[2][2] * Rr[8];
+    real att = 0.5 * (acos(ts_clip(cn, -1, 1)) + acos(ts_clip(cz, -1, 1)));
+    real e = sqrt(ts_dot(ep, ep)), evn = sqrt(ts_dot(ev, ev));
+    real om2 = x[10] * x[10] + x[11] * x[11] + x[12] * x[12];
+    int finite = 1;
+    for (int i = 0; i < TS_NX; i++) if (!isfinite(x[i])) finite = 0;
+    int crashed = !finite || e > env->max_pos_err || om2 > 30.0 * 30.0
+                || (env->ground > 0.0f && x[1] < -env->ground);
+    int timeout = env->tick >= env->max_steps;
+
+    real rew = env->reward_scale * (env->w_alive + env->w_pos * exp(-e / env->pos_scale) + env->w_vel * exp(-evn) + env->w_att * exp(-att / 0.3)
+                                    - env->w_rate * om2 - env->w_da * da2 - env->w_act * a2);
+    if (crashed) rew = -env->crash_penalty;
+    rew = ts_clip(rew, -1.0, 1.0);
+    env->rewards[0] = (float)rew;
+    env->terminals[0] = 0.0f;
+    if (finite) {
+        env->sum_e2 += e * e;
+        if (e > env->max_e) env->max_e = e;
+    }
+    env->ret += rew;
+    if (crashed || timeout) {
+        env->terminals[0] = 1.0f;
+        ts_end_episode(env, crashed);
+        ts_reset(env);
+        return;
+    }
+    ts_compute_obs(env);
+}
+
+void c_step(Tailsitter *env) {
+    float a[TS_ATN], da2, a2;
+    real u[4];
+    ts_step_begin(env, a, &da2, &a2, u);
+    ts_physics(env, u);
+    ts_step_end(env, a, da2, a2);
+}
+
+void c_render(Tailsitter *env) { (void)env; }
+void c_close(Tailsitter *env) { (void)env; }
+
+static void ts_init(Tailsitter *env) {
+    if (g_ts_model == NULL) {
+        const char *path = getenv("TAILSITTER_DATA");
+        g_ts_model = ts_load(path ? path : "ocean/tailsitter/tailsitter.dat");
+    }
+    env->m = g_ts_model;
+    // decorrelate the per-env seeds (vecenv numbers them 0, 1, 2, ...)
+    uint32_t s = env->rng * 2654435761u + 0x9E3779B9u;
+    env->rng = s ? s : 1u;
+    for (int i = 0; i < 8; i++) ts_rand(env);
+    env->env_steps = 0;
+    ts_perturb_nominal(env->m, &env->d);
+    ts_plant_init(&env->plant, env->m, &env->d);
+}

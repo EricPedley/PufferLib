@@ -642,6 +642,15 @@ Prec decoder_forward(void* w, void* activations, Prec input, cudaStream_t stream
     return a->out;
 }
 
+#ifdef PUF_SMALL_ACTION_INIT
+__global__ void decoder_fill_kernel(precision_t* p, float v, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        p[i] = from_float(v);
+    }
+}
+#endif
+
 void decoder_init_weights(void* w, ulong* seed, cudaStream_t stream) {
     DecoderWeights* dw = (DecoderWeights*)w;
     Prec wt = {
@@ -649,6 +658,16 @@ void decoder_init_weights(void* w, ulong* seed, cudaStream_t stream) {
         .shape = {dw->output_dim + 1, dw->hidden_dim},
     };
     puf_kaiming_init(&wt, 1.0f, (*seed)++, stream);
+#ifdef PUF_SMALL_ACTION_INIT
+    // continuous control of an unstable plant: start at the neutral action
+    // (action-mean rows at 0.01 gain, the value row as is) with low noise
+    // (logstd -1.5, sigma 0.22) -- from the 4.0 tailsitter fork
+    if (dw->continuous) {
+        Prec wa = {.data = dw->weight.data, .shape = {dw->output_dim, dw->hidden_dim}};
+        puf_kaiming_init(&wa, 0.01f, (*seed)++, stream);
+        decoder_fill_kernel<<<1, 64, 0, stream>>>(dw->logstd.data, -1.5f, dw->output_dim);
+    }
+#endif
 }
 
 void decoder_reg_params(void* w, Allocator* alloc) {
