@@ -17,7 +17,14 @@
 
 #include "plant.h"
 
+// TS_WIND_OBS (compile flag): the oracle wind observation -- the wind now and
+// 0.25 / 0.5 / 1 s ahead, body frame (12 more)
+#ifdef TS_WIND_OBS
+#define TS_OBS 64
+#else
 #define TS_OBS 52
+#endif
+#define TS_GUST_AHEAD 256      // control steps of the gust kept ahead (> 1 s)
 #define TS_ATN 4
 #define TS_DELAY_MAX 32
 #define TS_PWM_MIN 0.05
@@ -62,6 +69,10 @@ typedef struct Tailsitter {
     int nd, buf_head;
     int k0, tick;
     real wind_mean[3], gust[3], gust_std, gust_tau;
+    // the gust's future: gust_buf[(gust_head + k) % TS_GUST_AHEAD] acts k
+    // control steps from now (gust == the k = 0 one)
+    real gust_buf[TS_GUST_AHEAD][3];
+    int gust_head;
     real noise[5];          // gyro, att, pos, vel, rpm std (this episode)
     float prev_action[TS_ATN];
     real eint[3];           // leaky integral of the (measured) position error, world, m s
@@ -128,8 +139,15 @@ static void ts_sample(Tailsitter *env) {
         d->m_ext[i] = f * ts_unif(env, -0.0008, 0.0008);
     }
     ts_sample_wind(env, f);
+    {
+        real ag = exp(-m->ctrl_dt / env->gust_tau), sg = env->gust_std * sqrt(1 - ag * ag);
+        for (int i = 0; i < 3; i++) env->gust_buf[0][i] = env->gust_std * ts_normal(env);
+        for (int k = 1; k < TS_GUST_AHEAD; k++)
+            for (int i = 0; i < 3; i++) env->gust_buf[k][i] = ag * env->gust_buf[k - 1][i] + sg * ts_normal(env);
+        env->gust_head = 0;
+    }
     for (int i = 0; i < 3; i++) {
-        env->gust[i] = env->gust_std * ts_normal(env);
+        env->gust[i] = env->gust_buf[0][i];
         d->wind[i] = env->wind_mean[i] + env->gust[i];
     }
     real delay = m->esc_delay + f * (ts_unif(env, 0.001, 0.004) - m->esc_delay);
@@ -262,6 +280,16 @@ static void ts_compute_obs(Tailsitter *env) {
     }
     for (int i = 0; i < 3; i++) bi[i] = R[0][i] * wi[0] + R[1][i] * wi[1] + R[2][i] * wi[2];
     for (int i = 0; i < 3; i++) o[j++] = (float)(bi[i] * 2.0);
+#ifdef TS_WIND_OBS
+    // the oracle: the wind now and ahead, body frame, /5 m/s
+    static const int wahead[4] = {0, 62, 125, 250};
+    for (int a = 0; a < 4; a++) {
+        const real *gk = env->gust_buf[(env->gust_head + wahead[a]) % TS_GUST_AHEAD];
+        real ww[3] = {env->wind_mean[0] + gk[0], env->wind_mean[1] + gk[1], env->wind_mean[2] + gk[2]};
+        for (int i = 0; i < 3; i++) bi[i] = R[0][i] * ww[0] + R[1][i] * ww[1] + R[2][i] * ww[2];
+        for (int i = 0; i < 3; i++) o[j++] = (float)(bi[i] / 5.0);
+    }
+#endif
 }
 
 // --- step ---------------------------------------------------------------------------
@@ -277,10 +305,16 @@ static inline void ts_command(const Tailsitter *env, const float a[TS_ATN], real
 static void ts_physics(Tailsitter *env, const real u[4]) {
     const TSModel *m = env->m;
     real cdt = m->ctrl_dt, dt = cdt / env->substeps;
-    // the gust: an OU process sampled once per control period
+    // the gust: an OU process sampled once per control period, kept
+    // TS_GUST_AHEAD steps ahead (the oracle observation reads the future)
     real ag = exp(-cdt / env->gust_tau), sg = env->gust_std * sqrt(1 - ag * ag);
+    {
+        int last = (env->gust_head + TS_GUST_AHEAD - 1) % TS_GUST_AHEAD, h = env->gust_head;
+        for (int i = 0; i < 3; i++) env->gust_buf[h][i] = ag * env->gust_buf[last][i] + sg * ts_normal(env);
+        env->gust_head = (h + 1) % TS_GUST_AHEAD;
+    }
     for (int i = 0; i < 3; i++) {
-        env->gust[i] = ag * env->gust[i] + sg * ts_normal(env);
+        env->gust[i] = env->gust_buf[env->gust_head][i];
         env->plant.wind[i] = env->wind_mean[i] + env->gust[i];
     }
     for (int s = 0; s < env->substeps; s++) {

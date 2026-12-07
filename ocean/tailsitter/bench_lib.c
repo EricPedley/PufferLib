@@ -30,6 +30,15 @@ void tsb_obs(const double *x, int k, const float *a_prev, float *out) {
     memcpy(out, g_obs, sizeof(float) * TS_OBS);
 }
 
+// the oracle wind for the next tsb_obs (TS_WIND_OBS builds): now, +0.25, +0.5, +1 s (4 x 3, world)
+void tsb_set_wind(const double *w) {
+    static const int wahead[4] = {0, 62, 125, 250};
+    for (int i = 0; i < 3; i++) g_env.wind_mean[i] = 0.0;
+    g_env.gust_head = 0;
+    for (int a = 0; a < 4; a++)
+        for (int i = 0; i < 3; i++) g_env.gust_buf[wahead[a]][i] = w[3 * a + i];
+}
+
 void tsb_command(const float *a, int k, double *u) {
     g_env.k0 = 0;
     g_env.tick = k;
