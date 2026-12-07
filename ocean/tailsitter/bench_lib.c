@@ -12,6 +12,7 @@ int tsb_load(const char *path, double act_el, double act_pwm) {
     g_env.observations = g_obs;
     g_env.act_el = act_el;
     g_env.act_pwm = act_pwm;
+    g_env.oracle = 1;           // the caller sets the wind it sees (tsb_set_wind)
     return TS_OBS;
 }
 
@@ -77,4 +78,57 @@ void tsb_command(const float *a, int k, double *u) {
     float ac[TS_ATN];
     for (int i = 0; i < TS_ATN; i++) ac[i] = a[i] < -1 ? -1 : (a[i] > 1 ? 1 : a[i]);
     ts_command(&g_env, ac, u);
+}
+
+// --- the GPS-aided INS (ts_ins.h): the sensors simulated from the true motion and
+// the estimator fed them -------------------------------------------------------
+#include "ts_ins.h"
+
+static TSSens g_sens;
+static TSIns g_ins;
+static TSInsParam g_insp;
+
+// params: gyro_noise, gyro_bias, acc_noise, acc_bias, gps_ph, gps_pv, gps_tau, gps_pw,
+// gps_vh, gps_vv, gps_period, gps_delay (NULL: the defaults); the filter starts at the
+// true state with velocity / tilt / heading errors of sv (m/s), sth, syaw (rad)
+void tsb_ins_reset(const double *x0, unsigned int seed, const double *params, double sv, double sth, double syaw) {
+    ts_ins_default(&g_insp);
+    if (params) {
+        ins_real *f = &g_insp.gyro_noise;
+        for (int i = 0; i < 10; i++) f[i] = (ins_real)params[i];
+        g_insp.gps_period = (int)params[10];
+        g_insp.gps_delay = (int)params[11];
+    }
+    ins_real p0[3], v0[3], q0[4];
+    for (int i = 0; i < 3; i++) { p0[i] = (ins_real)x0[i]; v0[i] = (ins_real)x0[3 + i]; }
+    for (int i = 0; i < 4; i++) q0[i] = (ins_real)x0[6 + i];
+    ts_sens_reset(&g_sens, &g_insp, seed, p0, v0);
+    // the initial error: velocity, then a body rotation (tilt sth, heading syaw about world up)
+    ins_real v[3], q[4] = {q0[0], q0[1], q0[2], q0[3]};
+    for (int i = 0; i < 3; i++) v[i] = v0[i] + (ins_real)sv * ins_normal(&g_sens.rng);
+    ins_real R[3][3];
+    ins_qrot(q0, R);
+    ins_real thw[3] = {(ins_real)sth * ins_normal(&g_sens.rng), (ins_real)syaw * ins_normal(&g_sens.rng),
+                       (ins_real)sth * ins_normal(&g_sens.rng)};          // world: y is the heading axis
+    ins_real thb[3];
+    for (int i = 0; i < 3; i++) thb[i] = R[0][i] * thw[0] + R[1][i] * thw[1] + R[2][i] * thw[2];
+    ins_qrotvec(q, thb);
+    ins_real sh = (ins_real)(sth > syaw ? sth : syaw);
+    ts_ins_init(&g_ins, &g_insp, p0, v, q, 0.3f, (ins_real)(sv > 0.05 ? sv : 0.05), sh > 0.02f ? sh : 0.02f);
+}
+
+// one control step of the true motion x0 -> x1: the sensors, the filter; xo = the
+// estimate in the plant layout (servo / rpm states from x1); returns 1 on a GPS step
+int tsb_ins_step(const double *x0, const double *x1, double dt, double *xo) {
+    ins_real g[3], a[3], gp[3], gv[3];
+    int fix = ts_sens_step(&g_sens, x0, x1, (ins_real)dt, g, a, gp, gv);
+    ts_ins_predict(&g_ins, g, a, (ins_real)dt);
+    if (fix) ts_ins_gps(&g_ins, gp, gv);
+    ts_ins_state(&g_ins, x1, xo);
+    return fix;
+}
+
+// the filter's 1-sigma: position, velocity, attitude, gyro bias, accel bias (3 each)
+void tsb_ins_sigma(double *out) {
+    for (int i = 0; i < INS_N; i++) out[i] = sqrt((double)g_ins.P[i][i]);
 }

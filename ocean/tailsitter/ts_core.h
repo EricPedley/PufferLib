@@ -20,6 +20,8 @@
 #include <string.h>
 
 #include "plant.h"
+#define TS_INS_X real
+#include "ts_ins.h"
 
 // TS_WIND_OBS (compile flag): the oracle wind observation -- the wind now and
 // 0.25 / 0.5 / 1 s ahead, body frame (12 more)
@@ -67,6 +69,9 @@ typedef struct Tailsitter {
     float noise_cap;        // sensor noise scale <= this (the dynamics may go wider)
     // wind (wind.h): wind_steady_max 0 = the legacy ranges
     float wind_steady_max, wind_vert_max, gust_std_max, gust_tau_min, gust_tau_max, wind_pow;
+    int ins;                // 1: the policy sees the GPS-aided INS estimate (ts_ins.h), not the true state
+    float ins_scale;        // its sensor noise scaled by a per-episode log-uniform factor in [1/ins_scale, ins_scale]
+    int oracle;             // TS_WIND_OBS builds: 0 = zeros for the wind observation (what flight has)
     int wind_model;         // 0: the OU models above, 1: Dryden low-altitude (wind.h), scaled by height
     float w20_max, wind_alt, gust_vref;   // Dryden: max wind 20 ft up; lap height if no ground; field speed
 
@@ -87,6 +92,10 @@ typedef struct Tailsitter {
     real noise[5];          // gyro, att, pos, vel, rpm std (this episode)
     float prev_action[TS_ATN];
     real ground_ep;         // this episode's ground
+    TSSens sens;            // ins: the sensors and the estimator
+    TSIns est;
+    real xe[TS_NX];         // ... its estimate (p, v, q, om; the rest true)
+    real xprev[TS_NX];      // the state before the step's physics
     real eint[3];           // leaky integral of the (measured) position error, world, m s
     double env_steps;
     float dr;               // this episode's randomization scale
@@ -141,8 +150,9 @@ static void ts_ref_sync(Tailsitter *env) {
     for (int d = dlo; d <= 250; d++) {
         int k = (cur + d) % n;
         const real *r = m->ref_pva + 9 * k;
-        real dd = (env->x[0] - r[0]) * (env->x[0] - r[0]) + (env->x[1] - r[1]) * (env->x[1] - r[1])
-                + (env->x[2] - r[2]) * (env->x[2] - r[2]);
+        const real *xs = env->ins ? env->xe : env->x;     // where the airframe thinks it is
+        real dd = (xs[0] - r[0]) * (xs[0] - r[0]) + (xs[1] - r[1]) * (xs[1] - r[1])
+                + (xs[2] - r[2]) * (xs[2] - r[2]);
         if (dd < bd) { bd = dd; best = k; }
     }
     env->k0 = ((best - env->tick) % n + n) % n;
@@ -205,6 +215,44 @@ static void ts_sample(Tailsitter *env) {
 
 static void ts_compute_obs(Tailsitter *env);
 
+// --- the GPS-aided INS (ts_ins.h) ------------------------------------------------------
+
+// sensors and filter for a new episode, at its start state: the filter starts
+// near the truth (a converged filter's velocity / tilt / heading error)
+static void ts_ins_start(Tailsitter *env) {
+    TSInsParam p;
+    ts_ins_default(&p);
+    if (env->ins_scale > 1.0f) {
+        const real l = log(env->ins_scale);
+        const ins_real k = (ins_real)exp(ts_unif(env, -l, l));
+        p.gyro_noise *= k; p.gyro_bias *= k; p.acc_noise *= k; p.acc_bias *= k;
+        p.gps_ph *= k; p.gps_pv *= k; p.gps_pw *= k; p.gps_vh *= k; p.gps_vv *= k;
+    }
+    ins_real p0[3], v0[3], q[4];
+    for (int i = 0; i < 3; i++) { p0[i] = (ins_real)env->x[i]; v0[i] = (ins_real)env->x[3 + i]; }
+    for (int i = 0; i < 4; i++) q[i] = (ins_real)env->x[6 + i];
+    ts_sens_reset(&env->sens, &p, ts_rand(env), p0, v0);
+    ins_real v[3], R[3][3], thw[3], thb[3];
+    for (int i = 0; i < 3; i++) v[i] = v0[i] + 0.05f * (ins_real)ts_normal(env);
+    ins_qrot(q, R);
+    thw[0] = 0.0175f * (ins_real)ts_normal(env); thw[1] = 0.052f * (ins_real)ts_normal(env);
+    thw[2] = 0.0175f * (ins_real)ts_normal(env);
+    for (int i = 0; i < 3; i++) thb[i] = R[0][i] * thw[0] + R[1][i] * thw[1] + R[2][i] * thw[2];
+    ins_qrotvec(q, thb);
+    ts_ins_init(&env->est, &p, p0, v, q, 0.3f, 0.05f, 0.052f);
+    ts_ins_state(&env->est, env->x, env->xe);
+}
+
+// one control step: the sensors from the step's true motion, the filter
+static void ts_ins_advance(Tailsitter *env) {
+    ins_real g[3], a[3], gp[3], gv[3];
+    const ins_real dt = (ins_real)env->m->ctrl_dt;
+    const int fix = ts_sens_step(&env->sens, env->xprev, env->x, dt, g, a, gp, gv);
+    ts_ins_predict(&env->est, g, a, dt);
+    if (fix) ts_ins_gps(&env->est, gp, gv);
+    ts_ins_state(&env->est, env->x, env->xe);
+}
+
 static void ts_reset(Tailsitter *env) {
     const TSModel *m = env->m;
     real ramp = env->dr_ramp_steps > 0 ? env->env_steps / env->dr_ramp_steps : 1.0;
@@ -242,6 +290,8 @@ static void ts_reset(Tailsitter *env) {
     for (int i = 0; i < TS_ATN; i++) env->prev_action[i] = 0.0f;
     env->eint[0] = env->eint[1] = env->eint[2] = 0.0;
     env->sum_e2 = 0; env->max_e = 0; env->ret = 0;
+    memcpy(env->xe, env->x, sizeof(env->xe));
+    if (env->ins) ts_ins_start(env);
     ts_compute_obs(env);
 }
 
@@ -249,12 +299,12 @@ static void ts_reset(Tailsitter *env) {
 
 static void ts_compute_obs(Tailsitter *env) {
     const TSModel *m = env->m;
-    const real *x = env->x;
+    const real *x = env->ins ? env->xe : env->x;      // ins: the estimate (its own noise, none added)
     float *o = env->observations;
     const real *r = ts_ref(env, 0);
     real R[3][3];
     ts_qrot(x + 6, R);
-    if (env->noise[1] > 0) {
+    if (env->noise[1] > 0 && !env->ins) {
         // attitude noise as a small body rotation
         real th[3] = {env->noise[1] * ts_normal(env), env->noise[1] * ts_normal(env), env->noise[1] * ts_normal(env)};
         real an = sqrt(ts_dot(th, th)) + 1e-12;
@@ -265,10 +315,11 @@ static void ts_compute_obs(Tailsitter *env) {
         memcpy(R, Rn, sizeof(R));
     }
     real p[3], v[3], om[3];
+    const real nz = env->ins ? 0.0 : 1.0;
     for (int i = 0; i < 3; i++) {
-        p[i] = x[i] + env->noise[2] * ts_normal(env);
-        v[i] = x[3 + i] + env->noise[3] * ts_normal(env);
-        om[i] = x[10 + i] + env->noise[0] * ts_normal(env);
+        p[i] = x[i] + nz * env->noise[2] * ts_normal(env);
+        v[i] = x[3 + i] + nz * env->noise[3] * ts_normal(env);
+        om[i] = x[10 + i] + nz * env->noise[0] * ts_normal(env);
     }
     // everything in the (measured) body frame: a tailsitter's response to a
     // world-frame error flips between hover and wing-borne flight
@@ -330,6 +381,7 @@ static void ts_compute_obs(Tailsitter *env) {
         const real *gk = env->gust_buf[(env->gust_head + wahead[a]) % TS_GUST_AHEAD];
         real ww[3];
         ts_wind_world(env, gk, x[1], ww);         // (Dryden: at the current height)
+        if (!env->oracle) ww[0] = ww[1] = ww[2] = 0.0;
         for (int i = 0; i < 3; i++) bi[i] = R[0][i] * ww[0] + R[1][i] * ww[1] + R[2][i] * ww[2];
         for (int i = 0; i < 3; i++) o[j++] = (float)(bi[i] / 5.0);
     }
@@ -413,10 +465,12 @@ static void ts_step_begin(Tailsitter *env, float a[TS_ATN], float *da2, float *a
         *a2 += a[i] * a[i];
     }
     ts_command(env, a, u);
+    memcpy(env->xprev, env->x, sizeof(env->xprev));
 }
 
 static void ts_step_end(Tailsitter *env, const float a[TS_ATN], float da2, float a2) {
     const TSModel *m = env->m;
+    if (env->ins) ts_ins_advance(env);
     env->tick++;
     env->env_steps += 1.0;
     for (int i = 0; i < TS_ATN; i++) env->prev_action[i] = a[i];
