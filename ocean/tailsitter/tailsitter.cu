@@ -67,6 +67,7 @@ static void ts_configure(Env* t, Dict* kwargs) {
     t->p_start_zero = dict_get(kwargs, "p_start_zero");
     t->max_pos_err = dict_get(kwargs, "max_pos_err");
     t->ground = dict_get(kwargs, "ground");
+    t->ground_max = dict_get(kwargs, "ground_max");
     t->ref_sync = dict_get(kwargs, "ref_sync");
     t->w_pos = dict_get(kwargs, "w_pos");
     t->pos_scale = dict_get(kwargs, "pos_scale");

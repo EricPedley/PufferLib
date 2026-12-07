@@ -59,6 +59,7 @@ typedef struct Tailsitter {
     float dr_scale, dr_start, dr_ramp_steps;
     float p_start_zero, max_pos_err;
     float ground;           // > 0: the lap is flown this high, below it is a crash (survival mode)
+    float ground_max;       // > ground: each episode's ground drawn U[ground, ground_max] (recovery from deep sinks)
     int ref_sync;           // 1: re-phase the reference to the nearest point of the lap (path following)
     float w_pos, pos_scale, w_vel, w_alive, w_rate, w_da, w_act, w_att, reward_scale, crash_penalty;
     float act_el, act_pwm;   // action range about the feedforward: deg, PWM
@@ -82,6 +83,7 @@ typedef struct Tailsitter {
     int gust_head;
     real noise[5];          // gyro, att, pos, vel, rpm std (this episode)
     float prev_action[TS_ATN];
+    real ground_ep;         // this episode's ground
     real eint[3];           // leaky integral of the (measured) position error, world, m s
     double env_steps;
     float dr;               // this episode's randomization scale
@@ -198,6 +200,7 @@ static void ts_reset(Tailsitter *env) {
     if (ramp > 1.0) ramp = 1.0;
     env->dr = env->dr_scale * (env->dr_start + (1.0 - env->dr_start) * ramp);
     ts_sample(env);
+    env->ground_ep = env->ground_max > env->ground ? ts_unif(env, env->ground, env->ground_max) : env->ground;
     env->tick = 0;
     if (ts_unif(env, 0, 1) < env->p_start_zero) {
         // the benchmark's start: the trim turned to the lap's heading, at the reference
@@ -420,7 +423,7 @@ static void ts_step_end(Tailsitter *env, const float a[TS_ATN], float da2, float
     int finite = 1;
     for (int i = 0; i < TS_NX; i++) if (!isfinite(x[i])) finite = 0;
     int crashed = !finite || e > env->max_pos_err || om2 > 30.0 * 30.0
-                || (env->ground > 0.0f && x[1] < -env->ground);
+                || (env->ground > 0.0f && x[1] < -env->ground_ep);
     int timeout = env->tick >= env->max_steps;
 
     real rew = env->reward_scale * (env->w_alive + env->w_pos * exp(-e / env->pos_scale) + env->w_vel * exp(-evn) + env->w_att * exp(-att / 0.3)
