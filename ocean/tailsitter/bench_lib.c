@@ -92,6 +92,14 @@ static TSInsParam g_insp;
 // params: gyro_noise, gyro_bias, acc_noise, acc_bias, gps_ph, gps_pv, gps_tau, gps_pw,
 // gps_vh, gps_vv, gps_period, gps_delay (NULL: the defaults); the filter starts at the
 // true state with velocity / tilt / heading errors of sv (m/s), sth, syaw (rad)
+static int g_ins_aero;
+
+// the force-model wind fusion on (the next tsb_ins_reset): needs tailsitter.dat's phi record
+void tsb_ins_aero(int on) { g_ins_aero = on; }
+
+// the filter's wind estimate (world)
+void tsb_ins_wind(double *out) { for (int i = 0; i < 3; i++) out[i] = g_ins.wind[i]; }
+
 void tsb_ins_reset(const double *x0, unsigned int seed, const double *params, double sv, double sth, double syaw) {
     ts_ins_default(&g_insp);
     if (params) {
@@ -116,6 +124,21 @@ void tsb_ins_reset(const double *x0, unsigned int seed, const double *params, do
     ins_qrotvec(q, thb);
     ins_real sh = (ins_real)(sth > syaw ? sth : syaw);
     ts_ins_init(&g_ins, &g_insp, p0, v, q, 0.3f, (ins_real)(sv > 0.05 ? sv : 0.05), sh > 0.02f ? sh : 0.02f);
+    if (g_ins_aero && g_env.m->has_phi) {
+        const real *ph = g_env.m->phi;
+        TSAeroModel am;
+        memset(&am, 0, sizeof(am));
+        am.kx = (ins_real)ph[0]; am.kz = (ins_real)ph[1]; am.c_DV = (ins_real)ph[2]; am.c_LV = (ins_real)ph[3];
+        am.c_dT = (ins_real)ph[4]; am.c_dV = (ins_real)ph[5]; am.alpha0 = (ins_real)ph[6]; am.cT = (ins_real)ph[7];
+        am.mass = (ins_real)ph[8];
+        if (g_env.m->has_fmodel) {           // the estimation fit, when the file has it
+            am.use_feat = 1;
+            for (int i = 0; i < INS_NF; i++) { am.cx[i] = (ins_real)g_env.m->fmodel[i]; am.cz[i] = (ins_real)g_env.m->fmodel[INS_NF + i]; }
+            am.cT = (ins_real)g_env.m->fmodel[2 * INS_NF];
+        }
+        g_ins.am = am;
+        g_ins.aero_on = 1;
+    }
 }
 
 // one control step of the true motion x0 -> x1: the sensors, the filter; xo = the
@@ -125,6 +148,10 @@ int tsb_ins_step(const double *x0, const double *x1, double dt, double *xo) {
     int fix = ts_sens_step(&g_sens, x0, x1, (ins_real)dt, g, a, gp, gv);
     ts_ins_predict(&g_ins, g, a, (ins_real)dt);
     if (fix) ts_ins_gps(&g_ins, gp, gv);
+    if (g_ins.n_acc >= 5) {
+        const ins_real rpm[2] = {(ins_real)x1[15], (ins_real)x1[16]}, d[2] = {(ins_real)x1[13], (ins_real)x1[14]};
+        ts_ins_aero(&g_ins, rpm, d);
+    }
     ts_ins_state(&g_ins, x1, xo);
     return fix;
 }

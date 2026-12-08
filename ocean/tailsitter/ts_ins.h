@@ -25,6 +25,7 @@
 #pragma once
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifndef TS_INS_REAL
@@ -36,7 +37,7 @@
 typedef TS_INS_X ins_x;
 typedef TS_INS_REAL ins_real;
 
-#define INS_N 15
+#define INS_N 18           // p v th bg ba wind (world, the airflow's velocity)
 #define INS_HIST 64            // past estimates kept (control steps) > the GPS delay
 #define INS_G 9.81
 
@@ -154,9 +155,37 @@ static int ts_sens_step(TSSens *s, const ins_x *x0, const ins_x *x1, ins_real dt
 
 // --- the estimator (flight side) ----------------------------------------------------
 
+// the fitted force model (sim/flat_indi/phi_model.py, phi-theory: Tal & Karaman) the wind
+// fusion predicts the accelerometer with: body force from thrust per side, elevons and the
+// body air velocity; Fy = 0
+#define INS_NF 16
+typedef struct {
+    ins_real kx, kz, c_DV, c_LV, c_dT, c_dV, alpha0, cT, mass;
+    // or (use_feat) the estimation fit (sim/rl/puffer/fit_force.py): specific force x, z =
+    // coefficients . ts_ins_feat(body air velocity, thrust per side cT rpm^2, elevons)
+    int use_feat;
+    ins_real cx[INS_NF], cz[INS_NF];
+} TSAeroModel;
+
+// fit_force.py's feat(), one sample
+static inline void ts_ins_feat(const ins_real vb[3], const ins_real T_rl[2], const ins_real d_lr[2], ins_real f[INS_NF]) {
+    const ins_real u = vb[0], v = vb[1], w = vb[2];
+    const ins_real V = sqrtf((float)(u * u + v * v + w * w)), T = T_rl[0] + T_rl[1], ds = d_lr[0] + d_lr[1];
+    const ins_real dTd = T_rl[0] * d_lr[1] + T_rl[1] * d_lr[0];
+    f[0] = 1; f[1] = T; f[2] = T * u; f[3] = V * u; f[4] = V * w; f[5] = u * fabsf((float)u); f[6] = w * fabsf((float)w);
+    f[7] = u * w; f[8] = v * v; f[9] = dTd; f[10] = V * u * ds; f[11] = V * w * ds; f[12] = ds; f[13] = T * w;
+    f[14] = V * V * ds; f[15] = sqrtf(fabsf((float)T)) * u;
+}
+
 typedef struct {
     TSInsParam p;                          // the noise the filter assumes
-    ins_real pos[3], vel[3], q[4], bg[3], ba[3];
+    ins_real pos[3], vel[3], q[4], bg[3], ba[3], wind[3];
+    TSAeroModel am;
+    int aero_on;                           // fuse the force model (ts_ins_aero): wind observable
+    ins_real aero_sigma, wind_walk;        // its specific-force error (m/s^2); wind random walk (m/s/sqrt s)
+    int aero_wind_only;                    // the force model corrects only the wind (its error can't tilt the attitude)
+    ins_real acc_sum[3];                   // the accelerometer since the last aero update
+    int n_acc;
     ins_real P[INS_N][INS_N];
     ins_real hp[INS_HIST][3], hv[INS_HIST][3];   // past estimates (the GPS delay)
     int head;
@@ -176,12 +205,24 @@ static void ts_ins_init(TSIns *e, const TSInsParam *p, const ins_real pos[3], co
     for (int k = 0; k < INS_HIST; k++)
         for (int i = 0; i < 3; i++) { e->hp[k][i] = pos[i]; e->hv[k][i] = vel[i]; }
     e->head = 0;
+    // the wind: unknown, a few m/s horizontally
+    e->P[15][15] = e->P[17][17] = 9.0f;
+    e->P[16][16] = 1.0f;
+    e->aero_sigma = 1.0f;
+    e->wind_walk = 0.3f;
+#ifdef TS_INS_AERO_ALL
+    e->aero_wind_only = 0;                 // (the full update: model error leaks into the attitude, 3-5 deg)
+#else
+    e->aero_wind_only = 1;
+#endif
 }
 
 // the IMU over one step dt
 static void ts_ins_predict(TSIns *e, const ins_real gyro[3], const ins_real acc[3], ins_real dt) {
     ins_real R[3][3], om[3], f[3];
     for (int i = 0; i < 3; i++) { om[i] = gyro[i] - e->bg[i]; f[i] = acc[i] - e->ba[i]; e->om[i] = om[i]; }
+    for (int i = 0; i < 3; i++) e->acc_sum[i] += acc[i];
+    e->n_acc++;
     ins_qrot(e->q, R);
     ins_real a[3];
     for (int i = 0; i < 3; i++) a[i] = R[i][0] * f[0] + R[i][1] * f[1] + R[i][2] * f[2];
@@ -232,9 +273,134 @@ static void ts_ins_predict(TSIns *e, const ins_real gyro[3], const ins_real acc[
         e->P[6 + i][6 + i] += qth * qth;
         e->P[9 + i][9 + i] += qbg * qbg;
         e->P[12 + i][12 + i] += qba * qba;
+        const ins_real qw = e->wind_walk * (i == 1 ? 0.3f : 1.0f);
+        e->P[15 + i][15 + i] += qw * qw * dt;
     }
     e->head = (e->head + 1) % INS_HIST;
     for (int i = 0; i < 3; i++) { e->hp[e->head][i] = e->pos[i]; e->hv[e->head][i] = e->vel[i]; }
+}
+
+// apply an error-state correction; shift the stored past by the position / velocity part too
+static void ts_ins_inject(TSIns *e, const ins_real *dx) {
+    for (int i = 0; i < 3; i++) {
+        e->pos[i] += dx[i];
+        e->vel[i] += dx[3 + i];
+        e->bg[i] += dx[9 + i];
+        e->ba[i] += dx[12 + i];
+        e->wind[i] += dx[15 + i];
+    }
+    ins_qrotvec(e->q, dx + 6);
+    for (int h = 0; h < INS_HIST; h++)
+        for (int i = 0; i < 3; i++) { e->hp[h][i] += dx[i]; e->hv[h][i] += dx[3 + i]; }
+    for (int i = 0; i < INS_N; i++)
+        for (int j = i + 1; j < INS_N; j++) e->P[i][j] = e->P[j][i] = 0.5f * (e->P[i][j] + e->P[j][i]);
+}
+
+// the force model's specific force (body x, z) at velocity v, attitude q, wind w, with the
+// accel bias ba: what the accelerometer should read
+static void ts_ins_fpred(const TSIns *e, const ins_real v[3], const ins_real q[4], const ins_real w[3],
+                         const ins_real ba[3], const ins_real rpm[2], const ins_real d_lr[2], ins_real out[2]) {
+    const TSAeroModel *m = &e->am;
+    ins_real R[3][3], va[3], vb[3];
+    ins_qrot(q, R);
+    for (int i = 0; i < 3; i++) va[i] = v[i] - w[i];
+    for (int i = 0; i < 3; i++) vb[i] = R[0][i] * va[0] + R[1][i] * va[1] + R[2][i] * va[2];
+    if (m->use_feat) {
+        const ins_real T_rl[2] = {m->cT * rpm[0] * rpm[0], m->cT * rpm[1] * rpm[1]};
+        ins_real f[INS_NF], ox = 0, oz = 0;
+        ts_ins_feat(vb, T_rl, d_lr, f);
+        for (int i = 0; i < INS_NF; i++) { ox += m->cx[i] * f[i]; oz += m->cz[i] * f[i]; }
+        out[0] = ox + ba[0];
+        out[1] = oz + ba[2];
+        return;
+    }
+    const ins_real c = cosf((float)m->alpha0), s = sinf((float)m->alpha0);
+    const ins_real ux = c * vb[0] + s * vb[2], uz = -s * vb[0] + c * vb[2];   // the zero-lift frame
+    const ins_real U = sqrtf((float)(ux * ux + vb[1] * vb[1] + uz * uz));
+    const ins_real TR = m->cT * rpm[0] * rpm[0], TL = m->cT * rpm[1] * rpm[1], T = TR + TL;
+    const ins_real fx = m->kx * T - m->c_DV * U * ux;
+    const ins_real fz = m->kz * T - m->c_LV * U * uz - m->c_dT * (TR * d_lr[1] + TL * d_lr[0])
+                      - m->c_dV * U * ux * (d_lr[0] + d_lr[1]);
+    out[0] = (c * fx - s * fz) / m->mass + ba[0];
+    out[1] = (s * fx + c * fz) / m->mass + ba[2];
+}
+
+// fuse the force model: the accelerometer averaged since the last call against the
+// model's prediction (body x and z), the Jacobian by finite differences over v, the
+// attitude, the wind and the accel bias -- the wind becomes observable (ArduPilot EKF3's
+// drag fusion, with this airframe's lift and thrust too)
+static void ts_ins_aero(TSIns *e, const ins_real rpm[2], const ins_real d_lr[2]) {
+    if (e->n_acc == 0) return;
+    ins_real z[2] = {e->acc_sum[0] / e->n_acc, e->acc_sum[2] / e->n_acc};
+    // the model's error per axis (fit_force.py's held-out residual: x 0.17, z 0.85 m/s^2, with margin)
+    const ins_real sx = e->am.use_feat ? 0.3f : e->aero_sigma, sz = e->am.use_feat ? 1.0f : e->aero_sigma;
+    const ins_real an = e->p.acc_noise * e->p.acc_noise / e->n_acc;
+    const ins_real rr[2] = {sx * sx + an, sz * sz + an};
+    e->acc_sum[0] = e->acc_sum[1] = e->acc_sum[2] = 0.0f;
+    e->n_acc = 0;
+    if (!e->aero_on) return;
+    ins_real h0[2], H[2][INS_N];
+    memset(H, 0, sizeof(H));
+    ts_ins_fpred(e, e->vel, e->q, e->wind, e->ba, rpm, d_lr, h0);
+    const ins_real eps = 1e-2f;
+    for (int k = 0; k < 3; k++) {
+        ins_real v[3] = {e->vel[0], e->vel[1], e->vel[2]}, w[3] = {e->wind[0], e->wind[1], e->wind[2]}, q[4];
+        ins_real th[3] = {0, 0, 0}, h1[2];
+        v[k] += eps;
+        ts_ins_fpred(e, v, e->q, e->wind, e->ba, rpm, d_lr, h1);
+        H[0][3 + k] = (h1[0] - h0[0]) / eps; H[1][3 + k] = (h1[1] - h0[1]) / eps;
+        w[k] += eps;
+        ts_ins_fpred(e, e->vel, e->q, w, e->ba, rpm, d_lr, h1);
+        H[0][15 + k] = (h1[0] - h0[0]) / eps; H[1][15 + k] = (h1[1] - h0[1]) / eps;
+        memcpy(q, e->q, sizeof(q));
+        th[k] = eps;
+        ins_qrotvec(q, th);
+        ts_ins_fpred(e, e->vel, q, e->wind, e->ba, rpm, d_lr, h1);
+        H[0][6 + k] = (h1[0] - h0[0]) / eps; H[1][6 + k] = (h1[1] - h0[1]) / eps;
+    }
+    H[0][12] = 1.0f;                        // the bias reads straight through
+    H[1][14] = 1.0f;
+    ins_real dx[INS_N];
+    memset(dx, 0, sizeof(dx));
+    for (int m = 0; m < 2; m++) {
+        const ins_real r = rr[m];
+        ins_real PH[INS_N], S = r, y = z[m] - h0[m];
+        for (int i = 0; i < INS_N; i++) y -= H[m][i] * dx[i];
+        for (int i = 0; i < INS_N; i++) {
+            ins_real a = 0;
+            for (int j = 0; j < INS_N; j++) a += e->P[i][j] * H[m][j];
+            PH[i] = a;
+        }
+        for (int i = 0; i < INS_N; i++) S += H[m][i] * PH[i];
+        if (y * y > 25.0f * S) continue;    // a 5-sigma outlier (a stall the model doesn't know)
+        if (e->aero_wind_only) {
+            // a Schmidt-style update: the gain only on the wind; the others keep their covariance
+            ins_real K[INS_N];
+            for (int i = 0; i < INS_N; i++) K[i] = (i >= 15) ? PH[i] / S : 0.0f;
+            for (int i = 0; i < INS_N; i++) dx[i] += K[i] * y;
+            // P = (I - K H) P (I - K H)^T + K r K^T  (Joseph: K is not the optimal gain)
+            ins_real A[INS_N][INS_N], B2[INS_N][INS_N];
+            for (int i = 0; i < INS_N; i++)
+                for (int j = 0; j < INS_N; j++) A[i][j] = (i == j ? 1.0f : 0.0f) - K[i] * H[m][j];
+            for (int i = 0; i < INS_N; i++)
+                for (int j = 0; j < INS_N; j++) {
+                    ins_real a = 0;
+                    for (int k = 0; k < INS_N; k++) a += A[i][k] * e->P[k][j];
+                    B2[i][j] = a;
+                }
+            for (int i = 0; i < INS_N; i++)
+                for (int j = 0; j < INS_N; j++) {
+                    ins_real a = K[i] * r * K[j];
+                    for (int k = 0; k < INS_N; k++) a += B2[i][k] * A[j][k];
+                    e->P[i][j] = a;
+                }
+            continue;
+        }
+        for (int i = 0; i < INS_N; i++) dx[i] += PH[i] / S * y;
+        for (int i = 0; i < INS_N; i++)
+            for (int j = 0; j < INS_N; j++) e->P[i][j] -= PH[i] * PH[j] / S;
+    }
+    ts_ins_inject(e, dx);
 }
 
 // a GPS fix gps_delay steps old: the innovation against the estimate of then,
@@ -267,18 +433,7 @@ static void ts_ins_gps(TSIns *e, const ins_real gp[3], const ins_real gv[3]) {
         for (int i = 0; i < INS_N; i++)
             for (int j = 0; j < INS_N; j++) e->P[i][j] -= K[i] * row[j];
     }
-    // inject; shift the stored past by the position / velocity correction too
-    for (int i = 0; i < 3; i++) {
-        e->pos[i] += dx[i];
-        e->vel[i] += dx[3 + i];
-        e->bg[i] += dx[9 + i];
-        e->ba[i] += dx[12 + i];
-    }
-    ins_qrotvec(e->q, dx + 6);
-    for (int h = 0; h < INS_HIST; h++)
-        for (int i = 0; i < 3; i++) { e->hp[h][i] += dx[i]; e->hv[h][i] += dx[3 + i]; }
-    for (int i = 0; i < INS_N; i++)
-        for (int j = i + 1; j < INS_N; j++) e->P[i][j] = e->P[j][i] = 0.5f * (e->P[i][j] + e->P[j][i]);
+    ts_ins_inject(e, dx);
 }
 
 // the estimate in the plant's state layout (p, v, q, om; the rest from x_rest:

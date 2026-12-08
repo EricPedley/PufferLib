@@ -62,6 +62,10 @@ typedef struct {
     // courses: 0 the lap above, then any from $TAILSITTER_COURSES (sim/rl/puffer/courses.py),
     // concatenated in the ref_* arrays (n_tot samples): course c's samples start at course_off[c]
     int n_courses, n_tot;
+    real phi[9];           // the fitted force model (kx kz c_DV c_LV c_dT c_dV alpha0 cT mass), if the file has it
+    int has_phi;
+    real fmodel[33];       // the estimation force model (fit_force.py: 16 x, 16 z coefficients, cT), if the file has it
+    int has_fmodel;
     int *course_off, *course_n;
     real *course_sx;       // n_courses x TS_NX: each course's start (the hover trim at its heading)
 } TSModel;
@@ -98,6 +102,12 @@ static int ts_read_records(const char *path, TSRec *recs, int max) {
     }
     fclose(f);
     return k;
+}
+
+static const double *ts_find(TSRec *recs, int nrec, const char *name, int n) {
+    for (int i = 0; i < nrec; i++)
+        if (strcmp(recs[i].name, name) == 0 && recs[i].n == n) return recs[i].data;
+    return NULL;
 }
 
 static const double *ts_get(TSRec *recs, int nrec, const char *name, int n) {
@@ -214,6 +224,14 @@ static TSModel *ts_load(const char *path) {
     m->ref_R = (real *)malloc(sizeof(real) * 9 * m->n_ref); TS_ARR(m->ref_R, "ref_R", 9 * m->n_ref);
     m->ref_X = (real *)malloc(sizeof(real) * TS_NX * m->n_ref); TS_ARR(m->ref_X, "ref_X", TS_NX * m->n_ref);
     m->ref_u = (real *)malloc(sizeof(real) * 4 * m->n_ref); TS_ARR(m->ref_u, "ref_u", 4 * m->n_ref);
+    {
+        const double *ph = ts_find(recs, nrec, "phi", 9);
+        m->has_phi = ph != NULL;
+        for (int i = 0; i < 9; i++) m->phi[i] = ph ? (real)ph[i] : 0;
+        const double *fm = ts_find(recs, nrec, "fmodel", 33);
+        m->has_fmodel = fm != NULL;
+        for (int i = 0; i < 33; i++) m->fmodel[i] = fm ? (real)fm[i] : 0;
+    }
     for (int i = 0; i < nrec; i++) free(recs[i].data);
     free(recs);
     ts_load_courses(m, getenv("TAILSITTER_COURSES"));

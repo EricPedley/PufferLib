@@ -73,6 +73,7 @@ typedef struct Tailsitter {
     int ins;                // 1: the policy sees the GPS-aided INS estimate (ts_ins.h), not the true state
     float ins_scale;        // its sensor noise scaled by a per-episode log-uniform factor in [1/ins_scale, ins_scale]
     int oracle;             // TS_WIND_OBS builds: 0 = zeros for the wind observation (what flight has)
+    int wind_est;           // ins: the filter estimates the wind (force-model fusion) and the wind observation is it
     int wind_model;         // 0: the OU models above, 1: Dryden low-altitude (wind.h), scaled by height
     float w20_max, wind_alt, gust_vref;   // Dryden: max wind 20 ft up; lap height if no ground; field speed
 
@@ -243,6 +244,21 @@ static void ts_ins_start(Tailsitter *env) {
     for (int i = 0; i < 3; i++) thb[i] = R[0][i] * thw[0] + R[1][i] * thw[1] + R[2][i] * thw[2];
     ins_qrotvec(q, thb);
     ts_ins_init(&env->est, &p, p0, v, q, 0.3f, 0.05f, 0.052f);
+    if (env->wind_est && env->m->has_phi) {
+        const real *ph = env->m->phi;
+        TSAeroModel am;
+        memset(&am, 0, sizeof(am));
+        am.kx = (ins_real)ph[0]; am.kz = (ins_real)ph[1]; am.c_DV = (ins_real)ph[2]; am.c_LV = (ins_real)ph[3];
+        am.c_dT = (ins_real)ph[4]; am.c_dV = (ins_real)ph[5]; am.alpha0 = (ins_real)ph[6]; am.cT = (ins_real)ph[7];
+        am.mass = (ins_real)ph[8];
+        if (env->m->has_fmodel) {           // the estimation fit, when the file has it
+            am.use_feat = 1;
+            for (int i = 0; i < INS_NF; i++) { am.cx[i] = (ins_real)env->m->fmodel[i]; am.cz[i] = (ins_real)env->m->fmodel[INS_NF + i]; }
+            am.cT = (ins_real)env->m->fmodel[2 * INS_NF];
+        }
+        env->est.am = am;
+        env->est.aero_on = 1;
+    }
     ts_ins_state(&env->est, env->x, env->xe);
 }
 
@@ -253,6 +269,11 @@ static void ts_ins_advance(Tailsitter *env) {
     const int fix = ts_sens_step(&env->sens, env->xprev, env->x, dt, g, a, gp, gv);
     ts_ins_predict(&env->est, g, a, dt);
     if (fix) ts_ins_gps(&env->est, gp, gv);
+    if (env->est.n_acc >= 5) {              // the force model every 20 ms on the accelerometer's mean
+        const ins_real rpm[2] = {(ins_real)env->x[15], (ins_real)env->x[16]};
+        const ins_real d[2] = {(ins_real)env->x[13], (ins_real)env->x[14]};
+        ts_ins_aero(&env->est, rpm, d);
+    }
     ts_ins_state(&env->est, env->x, env->xe);
 }
 
@@ -404,6 +425,8 @@ static void ts_compute_obs(Tailsitter *env) {
         real ww[3];
         ts_wind_world(env, gk, x[1], ww);         // (Dryden: at the current height)
         if (!env->oracle) ww[0] = ww[1] = ww[2] = 0.0;
+        if (env->ins && env->wind_est)      // the filter's wind, held for the look-ahead slots
+            for (int i = 0; i < 3; i++) ww[i] = env->est.wind[i];
         for (int i = 0; i < 3; i++) bi[i] = R[0][i] * ww[0] + R[1][i] * ww[1] + R[2][i] * ww[2];
         for (int i = 0; i < 3; i++) o[j++] = (float)(bi[i] / 5.0);
     }
