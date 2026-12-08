@@ -42,6 +42,13 @@ static WPSet *wp_load_prefix(TSRec *recs, int nrec, const char *pre) {
             for (int a = 0; a < 3; a++) v[a] = w->p[in][a] - w->p[ip][a];
         }
         real nv = sqrt(ts_dot(v, v));
+        if (nv < 1e-6) {
+            // the neighbours coincide (a course that leaves and returns through the
+            // same point): the direction of arrival
+            int ip = i == 0 ? n - 2 : i - 1;
+            for (int a = 0; a < 3; a++) v[a] = w->p[i][a] - w->p[ip][a];
+            nv = sqrt(ts_dot(v, v)) + 1e-12;
+        }
         for (int a = 0; a < 3; a++) w->nrm[i][a] = v[a] / nv;
     }
     return w;
