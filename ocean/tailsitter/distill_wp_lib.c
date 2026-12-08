@@ -18,7 +18,8 @@ static float *g_obs, *g_act, *g_rew, *g_term;
 static int *g_gate;
 static float (*g_sprev)[TS_ATN];
 static int N;
-static float S_EL, S_PWM;            // the student's action ranges about the trim
+static float S_EL, S_PWM;
+static int S_OBS = WP_OBS;          // + 3 (the INS wind estimate) when wind_est            // the student's action ranges about the trim
 
 static inline const real *view(const Tailsitter *e) { return e->ins ? e->xe : e->x; }
 
@@ -60,15 +61,17 @@ int dl_init(int n, const char *path, const double *c) {
         e->gust_tau_min = c[19]; e->gust_tau_max = c[20];
         e->ins = (int)c[21]; e->ins_scale = c[22]; e->oracle = (int)c[23];
         e->course_mode = (int)c[26];
+        e->wind_est = (int)c[27];
         e->reward_scale = 0.05; e->crash_penalty = 1.0; e->w_alive = 0.2; e->w_pos = 0.3; e->pos_scale = 2.6;
         ts_init(e);
         ts_reset(e);
         gate_init(i);
     }
+    S_OBS = E[0].wind_est ? WP_OBS_WIND : WP_OBS;
     return TS_OBS;
 }
 
-int dl_student_obs_size(void) { return WP_OBS; }
+int dl_student_obs_size(void) { return S_OBS; }
 
 // the teacher's (tracking) and the student's (waypoint) observations
 void dl_obs(float *t_obs, float *s_obs) {
@@ -76,7 +79,12 @@ void dl_obs(float *t_obs, float *s_obs) {
     #pragma omp parallel for schedule(static)
     for (int i = 0; i < N; i++) {
         const real rt[2] = {E[i].m->trim_x[15], E[i].m->trim_x[16]};
-        wp_obs(W, g_gate[i], view(&E[i]), rt, g_sprev[i], s_obs + (size_t)i * WP_OBS);
+        if (S_OBS == WP_OBS_WIND) {
+            const real wnd[3] = {E[i].est.wind[0], E[i].est.wind[1], E[i].est.wind[2]};
+            wp_obs_wind(W, g_gate[i], view(&E[i]), rt, g_sprev[i], wnd, s_obs + (size_t)i * S_OBS);
+        } else {
+            wp_obs(W, g_gate[i], view(&E[i]), rt, g_sprev[i], s_obs + (size_t)i * S_OBS);
+        }
     }
 }
 

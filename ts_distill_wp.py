@@ -145,7 +145,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--teacher", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--lib", default=os.path.join(HERE, "ts_distill5/libdistill_wp2.so"))
+    ap.add_argument("--lib", default=os.path.join(HERE, "ts_distill5/libdistill_wp3.so"))
     ap.add_argument("--hidden", type=int, default=64)
     ap.add_argument("--layers", type=int, default=2)
     ap.add_argument("--t-hidden", type=int, default=256)
@@ -171,6 +171,7 @@ def main():
     ap.add_argument("--wind-pow", type=float, default=0.7)
     ap.add_argument("--ins-scale", type=float, default=2.0)
     ap.add_argument("--max-steps", type=int, default=3000)
+    ap.add_argument("--wind-est", type=int, default=0, help="1: the INS estimates the wind; the student sees it (+3 obs)")
     ap.add_argument("--course-mode", type=int, default=0, help="0 the lap, 1 random courses ($TAILSITTER_COURSES), 2 any")
     ap.add_argument("--eval", type=int, default=0, help="only evaluate: the student (or --eval-teacher) for this many iterations")
     ap.add_argument("--eval-teacher", action="store_true")
@@ -185,7 +186,7 @@ def main():
     # gust_std_max, gust_tau_min, gust_tau_max, ins, ins_scale, oracle
     cfg = [1.0, 0.15, a.act_el, a.act_pwm, 1, 1.0, a.max_steps, a.seed, a.ground, a.ground_max,
            a.max_pos_err, 1, 1, a.w20_max, a.wind_pow, 10.0, 6.0, 8.0, 5.0, 0.1, 0.6, 1, a.ins_scale, 0,
-           a.s_act_el, a.s_act_pwm, a.course_mode]
+           a.s_act_el, a.s_act_pwm, a.course_mode, a.wind_est]
     env = Envs(a.lib, a.n, cfg)
     teacher = MinGRUPolicy(env.n_tobs, 4, a.t_hidden, a.t_layers).to(dev)
     teacher.load_flat(np.fromfile(a.teacher, np.float32))

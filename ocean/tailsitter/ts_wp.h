@@ -10,6 +10,7 @@
 
 #define WP_K 3
 #define WP_OBS (7 * WP_K + 21)
+#define WP_OBS_WIND (WP_OBS + 3)   // ... and the INS's wind estimate (body, /5 m/s)
 #define WP_MAX 64
 
 typedef struct {
@@ -145,4 +146,13 @@ static void wp_obs(const WPSet *w, int g, const real *x, const real rpm_trim[2],
     for (int i = 0; i < 3; i++) o[j++] = (float)ts_clip(x[10 + i] / 5.0, -5, 5);
     for (int s = 0; s < 2; s++) o[j++] = (float)((x[15 + s] - rpm_trim[s]) / 1e4);
     for (int i = 0; i < 4; i++) o[j++] = prev[i];
+}
+
+// wp_obs, then the wind (world) in the body, /5 m/s
+static void wp_obs_wind(const WPSet *w, int g, const real *x, const real rpm_trim[2], const float prev[4],
+                        const real wind[3], float *o) {
+    wp_obs(w, g, x, rpm_trim, prev, o);
+    real R[3][3];
+    ts_qrot(x + 6, R);
+    for (int i = 0; i < 3; i++) o[WP_OBS + i] = (float)((R[0][i] * wind[0] + R[1][i] * wind[1] + R[2][i] * wind[2]) / 5.0);
 }
