@@ -13,6 +13,7 @@ int tsb_load(const char *path, double act_el, double act_pwm) {
     g_env.act_el = act_el;
     g_env.act_pwm = act_pwm;
     g_env.oracle = 1;           // the caller sets the wind it sees (tsb_set_wind)
+    ts_set_course(&g_env, 0);
     return TS_OBS;
 }
 

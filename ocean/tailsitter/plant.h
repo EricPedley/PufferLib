@@ -59,6 +59,11 @@ typedef struct {
     real *ref_R;           // n_ref x 9 (row-major body -> world)
     real *ref_X;           // n_ref x 19
     real *ref_u;           // n_ref x 4: the planner's feedforward (elevon L, R deg; PWM R, L)
+    // courses: 0 the lap above, then any from $TAILSITTER_COURSES (sim/rl/puffer/courses.py),
+    // concatenated in the ref_* arrays (n_tot samples): course c's samples start at course_off[c]
+    int n_courses, n_tot;
+    int *course_off, *course_n;
+    real *course_sx;       // n_courses x TS_NX: each course's start (the hover trim at its heading)
 } TSModel;
 
 // Per-episode parameter scales and disturbances (sim/rl/env.py Perturbed)
@@ -111,6 +116,51 @@ static const double *ts_get(TSRec *recs, int nrec, const char *name, int n) {
 
 #define TS_SC(field) m->field = ts_get(recs, nrec, #field, 1)[0]
 #define TS_ARR(dst, name, cnt) memcpy((dst), ts_get(recs, nrec, name, (cnt)), sizeof(double) * (cnt))
+
+// append the courses of a courses file (n_courses; c{i}_n_ref, c{i}_ref_pva, ...) to m's
+// reference arrays; with no file, the one lap is course 0
+static void ts_load_courses(TSModel *m, const char *path) {
+    int nc = 0;
+    TSRec *recs = NULL;
+    int nrec = 0;
+    if (path && path[0]) {
+        recs = (TSRec *)calloc(65536, sizeof(TSRec));
+        nrec = ts_read_records(path, recs, 65536);
+        nc = (int)ts_get(recs, nrec, "n_courses", 1)[0];
+    }
+    m->n_courses = 1 + nc;
+    m->course_off = (int *)malloc(sizeof(int) * m->n_courses);
+    m->course_n = (int *)malloc(sizeof(int) * m->n_courses);
+    m->course_sx = (real *)malloc(sizeof(real) * TS_NX * m->n_courses);
+    m->course_off[0] = 0; m->course_n[0] = m->n_ref;
+    for (int k = 0; k < TS_NX; k++) m->course_sx[k] = m->start_x[k];
+    int tot = m->n_ref;
+    char nm[64];
+    for (int c = 0; c < nc; c++) {
+        snprintf(nm, sizeof(nm), "c%d_n_ref", c);
+        m->course_off[1 + c] = tot;
+        m->course_n[1 + c] = (int)ts_get(recs, nrec, nm, 1)[0];
+        tot += m->course_n[1 + c];
+    }
+    m->n_tot = tot;
+    if (nc == 0) return;
+    m->ref_pva = (real *)realloc(m->ref_pva, sizeof(real) * 9 * tot);
+    m->ref_R = (real *)realloc(m->ref_R, sizeof(real) * 9 * tot);
+    m->ref_X = (real *)realloc(m->ref_X, sizeof(real) * TS_NX * tot);
+    m->ref_u = (real *)realloc(m->ref_u, sizeof(real) * 4 * tot);
+    for (int c = 0; c < nc; c++) {
+        const int o = m->course_off[1 + c], n = m->course_n[1 + c];
+#define TS_CARR(dst, key, cnt) do { snprintf(nm, sizeof(nm), "c%d_" key, c); TS_ARR(dst, nm, cnt); } while (0)
+        TS_CARR(m->ref_pva + 9 * (size_t)o, "ref_pva", 9 * n);
+        TS_CARR(m->ref_R + 9 * (size_t)o, "ref_R", 9 * n);
+        TS_CARR(m->ref_X + TS_NX * (size_t)o, "ref_X", TS_NX * n);
+        TS_CARR(m->ref_u + 4 * (size_t)o, "ref_u", 4 * n);
+        TS_CARR(m->course_sx + TS_NX * (size_t)(1 + c), "start_x", TS_NX);
+#undef TS_CARR
+    }
+    for (int i = 0; i < nrec; i++) free(recs[i].data);
+    free(recs);
+}
 
 static TSModel *ts_load(const char *path) {
     TSRec *recs = (TSRec *)calloc(256, sizeof(TSRec));
@@ -166,6 +216,7 @@ static TSModel *ts_load(const char *path) {
     m->ref_u = (real *)malloc(sizeof(real) * 4 * m->n_ref); TS_ARR(m->ref_u, "ref_u", 4 * m->n_ref);
     for (int i = 0; i < nrec; i++) free(recs[i].data);
     free(recs);
+    ts_load_courses(m, getenv("TAILSITTER_COURSES"));
     return m;
 }
 

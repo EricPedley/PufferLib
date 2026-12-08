@@ -69,6 +69,7 @@ typedef struct Tailsitter {
     float noise_cap;        // sensor noise scale <= this (the dynamics may go wider)
     // wind (wind.h): wind_steady_max 0 = the legacy ranges
     float wind_steady_max, wind_vert_max, gust_std_max, gust_tau_min, gust_tau_max, wind_pow;
+    int course_mode;        // 0: the lap (course 0); 1: a random generated course per episode; 2: any course
     int ins;                // 1: the policy sees the GPS-aided INS estimate (ts_ins.h), not the true state
     float ins_scale;        // its sensor noise scaled by a per-episode log-uniform factor in [1/ins_scale, ins_scale]
     int oracle;             // TS_WIND_OBS builds: 0 = zeros for the wind observation (what flight has)
@@ -92,6 +93,8 @@ typedef struct Tailsitter {
     real noise[5];          // gyro, att, pos, vel, rpm std (this episode)
     float prev_action[TS_ATN];
     real ground_ep;         // this episode's ground
+    int course, nref;       // this episode's course and its reference (pointers into the model's)
+    const real *rpva, *rR, *rX, *ru, *sx;
     TSSens sens;            // ins: the sensors and the estimator
     TSIns est;
     real xe[TS_NX];         // ... its estimate (p, v, q, om; the rest true)
@@ -129,10 +132,10 @@ static inline real ts_logu(Tailsitter *env, real k, real f) {
 // --- reference ---------------------------------------------------------------------
 
 static inline int ts_ref_idx(const Tailsitter *env, int ahead) {
-    return (env->k0 + env->tick + ahead) % env->m->n_ref;
+    return (env->k0 + env->tick + ahead) % env->nref;
 }
 static inline const real *ts_ref(const Tailsitter *env, int ahead) {
-    return env->m->ref_pva + 9 * ts_ref_idx(env, ahead);
+    return env->rpva + 9 * ts_ref_idx(env, ahead);
 }
 
 // path following: re-phase the reference to the nearest point of the planned lap
@@ -142,14 +145,14 @@ static inline const real *ts_ref(const Tailsitter *env, int ahead) {
 // tail) the clock runs, or the nearest point would be "stay here"
 static void ts_ref_sync(Tailsitter *env) {
     const TSModel *m = env->m;
-    int n = m->n_ref, cur = ts_ref_idx(env, 0), best = cur;
-    const real *rc = m->ref_pva + 9 * cur;
+    int n = env->nref, cur = ts_ref_idx(env, 0), best = cur;
+    const real *rc = env->rpva + 9 * cur;
     if (rc[3] * rc[3] + rc[4] * rc[4] + rc[5] * rc[5] < 2.0 * 2.0) return;
     real bd = 1e30;
     int dlo = cur < 60 ? -cur : -60;
     for (int d = dlo; d <= 250; d++) {
         int k = (cur + d) % n;
-        const real *r = m->ref_pva + 9 * k;
+        const real *r = env->rpva + 9 * k;
         const real *xs = env->ins ? env->xe : env->x;     // where the airframe thinks it is
         real dd = (xs[0] - r[0]) * (xs[0] - r[0]) + (xs[1] - r[1]) * (xs[1] - r[1])
                 + (xs[2] - r[2]) * (xs[2] - r[2]);
@@ -253,8 +256,27 @@ static void ts_ins_advance(Tailsitter *env) {
     ts_ins_state(&env->est, env->x, env->xe);
 }
 
+static inline void ts_set_course(Tailsitter *env, int c) {
+    const TSModel *m = env->m;
+    const int o = m->course_off[c];
+    env->course = c;
+    env->nref = m->course_n[c];
+    env->rpva = m->ref_pva + 9 * (size_t)o;
+    env->rR = m->ref_R + 9 * (size_t)o;
+    env->rX = m->ref_X + TS_NX * (size_t)o;
+    env->ru = m->ref_u + 4 * (size_t)o;
+    env->sx = m->course_sx + TS_NX * (size_t)c;
+}
+
 static void ts_reset(Tailsitter *env) {
     const TSModel *m = env->m;
+    {
+        const int nc = m->n_courses;
+        int c = 0;
+        if (env->course_mode == 1 && nc > 1) c = 1 + (int)(ts_rand(env) % (uint32_t)(nc - 1));
+        else if (env->course_mode == 2) c = (int)(ts_rand(env) % (uint32_t)nc);
+        ts_set_course(env, c);
+    }
     real ramp = env->dr_ramp_steps > 0 ? env->env_steps / env->dr_ramp_steps : 1.0;
     if (ramp > 1.0) ramp = 1.0;
     env->dr = env->dr_scale * (env->dr_start + (1.0 - env->dr_start) * ramp);
@@ -264,13 +286,13 @@ static void ts_reset(Tailsitter *env) {
     if (ts_unif(env, 0, 1) < env->p_start_zero) {
         // the benchmark's start: the trim turned to the lap's heading, at the reference
         env->k0 = 0;
-        memcpy(env->x, m->start_x, sizeof(real) * TS_NX);
-        const real *r = m->ref_pva;
+        memcpy(env->x, env->sx, sizeof(real) * TS_NX);
+        const real *r = env->rpva;
         for (int i = 0; i < 3; i++) { env->x[i] = r[i]; env->x[3 + i] = r[3 + i]; }
     } else {
-        env->k0 = (int)(ts_rand(env) % (uint32_t)m->n_ref);
-        memcpy(env->x, m->ref_X + TS_NX * env->k0, sizeof(real) * TS_NX);
-        const real *r = m->ref_pva + 9 * env->k0;
+        env->k0 = (int)(ts_rand(env) % (uint32_t)env->nref);
+        memcpy(env->x, env->rX + TS_NX * env->k0, sizeof(real) * TS_NX);
+        const real *r = env->rpva + 9 * env->k0;
         for (int i = 0; i < 3; i++) {
             env->x[i] = r[i] + ts_unif(env, -0.3, 0.3);
             env->x[3 + i] += ts_unif(env, -0.3, 0.3);
@@ -351,7 +373,7 @@ static void ts_compute_obs(Tailsitter *env) {
     for (int a = 0; a < 3; a++) o[j++] = (float)R[1][a];
     for (int a = 0; a < 3; a++)
         for (int b = 0; b < 3; b++) if (a != 1) o[j++] = (float)R[a][b];
-    const real *Rr = m->ref_R + 9 * ts_ref_idx(env, 0);
+    const real *Rr = env->rR + 9 * ts_ref_idx(env, 0);
     for (int c = 0; c < 3; c += 2) {      // the reference nose and belly, in the body
         real rc[3] = {Rr[c], Rr[3 + c], Rr[6 + c]};
         TS_BODY(rc, bv);
@@ -362,7 +384,7 @@ static void ts_compute_obs(Tailsitter *env) {
     for (int s = 0; s < 2; s++)
         o[j++] = (float)((x[15 + s] + env->noise[4] * ts_normal(env) - m->trim_x[15 + s]) / 1e4);
     for (int i = 0; i < TS_ATN; i++) o[j++] = env->prev_action[i];
-    const real *uf = m->ref_u + 4 * ts_ref_idx(env, 0);
+    const real *uf = env->ru + 4 * ts_ref_idx(env, 0);
     o[j++] = (float)(uf[0] / 30.0); o[j++] = (float)(uf[1] / 30.0);
     o[j++] = (float)((uf[2] - 0.5) * 2.0); o[j++] = (float)((uf[3] - 0.5) * 2.0);
     // the leaky integral of the position error (tau 2 s, |.| <= 1 m s), in the
@@ -393,7 +415,7 @@ static void ts_compute_obs(Tailsitter *env) {
 // action -> plant input: about the planner's feedforward at this reference sample
 static inline void ts_command(const Tailsitter *env, const float a[TS_ATN], real u[4]) {
     const TSModel *m = env->m;
-    const real *uf = m->ref_u + 4 * ts_ref_idx(env, 0);
+    const real *uf = env->ru + 4 * ts_ref_idx(env, 0);
     for (int s = 0; s < 2; s++) u[s] = ts_clip(uf[s] + a[s] * env->act_el, -m->emax, m->emax);
     for (int s = 2; s < 4; s++) u[s] = ts_clip(uf[s] + a[s] * env->act_pwm, TS_PWM_MIN, 1.0);
 }
@@ -482,7 +504,7 @@ static void ts_step_end(Tailsitter *env, const float a[TS_ATN], float da2, float
     // attitude: the angle between the nose and the flatness nose, and the belly and its
     real Rb[3][3];
     ts_qrot(x + 6, Rb);
-    const real *Rr = m->ref_R + 9 * ts_ref_idx(env, 0);
+    const real *Rr = env->rR + 9 * ts_ref_idx(env, 0);
     real cn = Rb[0][0] * Rr[0] + Rb[1][0] * Rr[3] + Rb[2][0] * Rr[6];
     real cz = Rb[0][2] * Rr[2] + Rb[1][2] * Rr[5] + Rb[2][2] * Rr[8];
     real att = 0.5 * (acos(ts_clip(cn, -1, 1)) + acos(ts_clip(cz, -1, 1)));

@@ -30,7 +30,7 @@ s = s.replace("static const int ", "const int ")          # function-scope stati
 assert "typedef struct Tailsitter {" in s
 s = s.replace("typedef struct Tailsitter {", "struct Env {\n    Agent agents[1];               // pufferl's CPU-path fields (unused on the GPU)\n    int tag, boundary_reached;")
 s = re.sub(r"\}\s*Tailsitter;", "};\ntypedef Env Tailsitter;", s, count=1)
-HOST_ONLY = {"ts_read_records", "ts_get", "ts_load", "ts_init"}
+HOST_ONLY = {"ts_read_records", "ts_get", "ts_load", "ts_load_courses", "ts_init"}
 def mark(m):
     name = m.group("name")
     if name in HOST_ONLY:

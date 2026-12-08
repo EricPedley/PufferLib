@@ -50,10 +50,13 @@ static const TSModel* ts_model_device(const TSModel* m) {
     h.invT = (float*)ts_dcopy(m->invT, sizeof(float) * m->np * m->np);
     h.GT = (float*)ts_dcopy(m->GT, sizeof(float) * m->ns * m->np);
     h.H = (real*)ts_dcopy(m->H, sizeof(real) * m->ns * m->ns);
-    h.ref_pva = (real*)ts_dcopy(m->ref_pva, sizeof(real) * 9 * m->n_ref);
-    h.ref_R = (real*)ts_dcopy(m->ref_R, sizeof(real) * 9 * m->n_ref);
-    h.ref_X = (real*)ts_dcopy(m->ref_X, sizeof(real) * TS_NX * m->n_ref);
-    h.ref_u = (real*)ts_dcopy(m->ref_u, sizeof(real) * 4 * m->n_ref);
+    h.ref_pva = (real*)ts_dcopy(m->ref_pva, sizeof(real) * 9 * m->n_tot);
+    h.ref_R = (real*)ts_dcopy(m->ref_R, sizeof(real) * 9 * m->n_tot);
+    h.ref_X = (real*)ts_dcopy(m->ref_X, sizeof(real) * TS_NX * m->n_tot);
+    h.ref_u = (real*)ts_dcopy(m->ref_u, sizeof(real) * 4 * m->n_tot);
+    h.course_off = (int*)ts_dcopy(m->course_off, sizeof(int) * m->n_courses);
+    h.course_n = (int*)ts_dcopy(m->course_n, sizeof(int) * m->n_courses);
+    h.course_sx = (real*)ts_dcopy(m->course_sx, sizeof(real) * TS_NX * m->n_courses);
     return (const TSModel*)ts_dcopy(&h, sizeof(TSModel));
 }
 
@@ -91,6 +94,7 @@ static void ts_configure(Env* t, Dict* kwargs) {
     t->wind_pow = dict_get(kwargs, "wind_pow");
     t->wind_model = (int)dict_get(kwargs, "wind_model");
     t->ins = (int)dict_get(kwargs, "ins");
+    t->course_mode = (int)dict_get(kwargs, "course_mode");
     t->ins_scale = dict_get(kwargs, "ins_scale");
     t->oracle = (int)dict_get(kwargs, "oracle");
     t->w20_max = dict_get(kwargs, "w20_max");
