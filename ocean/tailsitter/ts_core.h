@@ -70,6 +70,9 @@ typedef struct Tailsitter {
     // wind (wind.h): wind_steady_max 0 = the legacy ranges
     float wind_steady_max, wind_vert_max, gust_std_max, gust_tau_min, gust_tau_max, wind_pow;
     int course_mode;        // 0: the lap (course 0); 1: a random generated course per episode; 2: any course
+    float p_hover, hover_r; // start-of-lap episodes: this share engage from a pilot's hover near the start
+                            // (offset <= hover_r m, any heading, some motion and tilt) on a part-converged INS
+    int hover_ep;           // this episode's start is such a hover
     int ins;                // 1: the policy sees the GPS-aided INS estimate (ts_ins.h), not the true state
     float ins_scale;        // its sensor noise scaled by a per-episode log-uniform factor in [1/ins_scale, ins_scale]
     int oracle;             // TS_WIND_OBS builds: 0 = zeros for the wind observation (what flight has)
@@ -236,14 +239,19 @@ static void ts_ins_start(Tailsitter *env) {
     for (int i = 0; i < 3; i++) { p0[i] = (ins_real)env->x[i]; v0[i] = (ins_real)env->x[3 + i]; }
     for (int i = 0; i < 4; i++) q[i] = (ins_real)env->x[6 + i];
     ts_sens_reset(&env->sens, &p, ts_rand(env), p0, v0);
-    ins_real v[3], R[3][3], thw[3], thb[3];
-    for (int i = 0; i < 3; i++) v[i] = v0[i] + 0.05f * (ins_real)ts_normal(env);
+    ins_real v[3], R[3][3], thw[3], thb[3], pe[3];
+    // a pilot's hover start: the firmware's INS after its heading fit (SITL: ~0.5 m, 5 deg off)
+    const ins_real sp = env->hover_ep ? 0.5f : 0.0f, sh = env->hover_ep ? 0.087f : 0.052f;
+    for (int i = 0; i < 3; i++) {
+        v[i] = v0[i] + (env->hover_ep ? 0.1f : 0.05f) * (ins_real)ts_normal(env);
+        pe[i] = p0[i] + sp * (ins_real)ts_normal(env);
+    }
     ins_qrot(q, R);
-    thw[0] = 0.0175f * (ins_real)ts_normal(env); thw[1] = 0.052f * (ins_real)ts_normal(env);
+    thw[0] = 0.0175f * (ins_real)ts_normal(env); thw[1] = sh * (ins_real)ts_normal(env);
     thw[2] = 0.0175f * (ins_real)ts_normal(env);
     for (int i = 0; i < 3; i++) thb[i] = R[0][i] * thw[0] + R[1][i] * thw[1] + R[2][i] * thw[2];
     ins_qrotvec(q, thb);
-    ts_ins_init(&env->est, &p, p0, v, q, 0.3f, 0.05f, 0.052f);
+    ts_ins_init(&env->est, &p, pe, v, q, env->hover_ep ? 0.6f : 0.3f, env->hover_ep ? 0.15f : 0.05f, sh);
     if (env->wind_est && env->m->has_phi) {
         const real *ph = env->m->phi;
         TSAeroModel am;
@@ -304,12 +312,33 @@ static void ts_reset(Tailsitter *env) {
     env->ground_ep = env->ground_max > env->ground ? ts_unif(env, env->ground, env->ground_max) : env->ground;
     ts_sample(env);
     env->tick = 0;
+    env->hover_ep = 0;
     if (ts_unif(env, 0, 1) < env->p_start_zero) {
         // the benchmark's start: the trim turned to the lap's heading, at the reference
         env->k0 = 0;
         memcpy(env->x, env->sx, sizeof(real) * TS_NX);
         const real *r = env->rpva;
         for (int i = 0; i < 3; i++) { env->x[i] = r[i]; env->x[3 + i] = r[3 + i]; }
+        if (ts_unif(env, 0, 1) < env->p_hover) {
+            // the pilot's hover where the switch is flipped: near the start, any heading, drifting
+            env->hover_ep = 1;
+            const real rr = env->hover_r * sqrt(ts_unif(env, 0, 1)), a = ts_unif(env, 0, 2 * TS_PI);
+            env->x[0] += rr * cos(a);
+            env->x[2] += rr * sin(a);
+            env->x[1] += ts_unif(env, -2.0, 2.0);
+            env->x[3] += ts_unif(env, -1.0, 1.0);
+            env->x[4] += ts_unif(env, -0.5, 0.5);
+            env->x[5] += ts_unif(env, -1.0, 1.0);
+            const real psi = ts_unif(env, -TS_PI, TS_PI);
+            const real qy[4] = {cos(psi / 2), 0.0, sin(psi / 2), 0.0};
+            real q[4];
+            ts_qmul(qy, env->x + 6, q);                     // about world up
+            real ax[3] = {ts_normal(env), ts_normal(env), ts_normal(env)};
+            const real an = sqrt(ts_dot(ax, ax)) + 1e-9, ang = ts_unif(env, 0, 0.17);
+            const real dq[4] = {cos(ang / 2), sin(ang / 2) * ax[0] / an, sin(ang / 2) * ax[1] / an, sin(ang / 2) * ax[2] / an};
+            ts_qmul(q, dq, env->x + 6);                     // a tilt up to 10 deg, body
+            for (int i = 0; i < 3; i++) env->x[10 + i] += ts_unif(env, -0.3, 0.3);
+        }
     } else {
         env->k0 = (int)(ts_rand(env) % (uint32_t)env->nref);
         memcpy(env->x, env->rX + TS_NX * env->k0, sizeof(real) * TS_NX);

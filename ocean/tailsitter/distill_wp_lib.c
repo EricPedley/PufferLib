@@ -30,7 +30,7 @@ static void gate_init(int i) {
     for (int k = 0; k < TS_ATN; k++) g_sprev[i][k] = 0.0f;
 }
 
-// cfg as distill_lib.c's, then the student's act_el, act_pwm
+// cfg as distill_lib.c's, then the student's act_el, act_pwm, course_mode, wind_est, p_hover, hover_r
 int dl_init(int n, const char *path, const double *c) {
     setenv("TAILSITTER_DATA", path, 1);
     N = n;
@@ -62,6 +62,7 @@ int dl_init(int n, const char *path, const double *c) {
         e->ins = (int)c[21]; e->ins_scale = c[22]; e->oracle = (int)c[23];
         e->course_mode = (int)c[26];
         e->wind_est = (int)c[27];
+        e->p_hover = c[28]; e->hover_r = c[29];
         e->reward_scale = 0.05; e->crash_penalty = 1.0; e->w_alive = 0.2; e->w_pos = 0.3; e->pos_scale = 2.6;
         ts_init(e);
         ts_reset(e);
@@ -150,6 +151,6 @@ void dl_step(const float *a_student, const float *a_teacher, const int *who, flo
         if (e->terminals[0] > 0) { gate_init(i); continue; }
         for (int k = 0; k < 4; k++) g_sprev[i][k] = a_s[k];
         real e1 = 0.0;
-        if (wp_crossed(W, g, pe0, view(e), &e1)) g_gate[i] = wp_next(W, g);
+        if (wp_crossed(W, g, pe0, view(e), &e1)) g_gate[i] = wp_advance(W, g, view(e));
     }
 }

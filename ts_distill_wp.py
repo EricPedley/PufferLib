@@ -177,16 +177,20 @@ def main():
     ap.add_argument("--eval-teacher", action="store_true")
     ap.add_argument("--s-act-el", type=float, default=45.0, help="the student's elevon range about the trim, deg")
     ap.add_argument("--s-act-pwm", type=float, default=0.64)
+    ap.add_argument("--p-start-zero", type=float, default=0.15, help="episodes from the start of the lap (else mid-lap)")
+    ap.add_argument("--p-hover", type=float, default=0.0, help="of those, the share engaging from a pilot's hover near the start")
+    ap.add_argument("--hover-r", type=float, default=6.0, help="the hover's horizontal offset from the start, at most (m)")
     a = ap.parse_args()
     torch.manual_seed(a.seed)
     np.random.seed(a.seed)
     dev = torch.device("cuda")
     # dr_scale, p_start_zero, act_el, act_pwm, obs_noise, noise_cap, max_steps, seed, ground, ground_max,
     # max_pos_err, ref_sync, wind_model, w20_max, wind_pow, wind_alt, gust_vref, wind_steady_max,
-    # gust_std_max, gust_tau_min, gust_tau_max, ins, ins_scale, oracle
-    cfg = [1.0, 0.15, a.act_el, a.act_pwm, 1, 1.0, a.max_steps, a.seed, a.ground, a.ground_max,
+    # gust_std_max, gust_tau_min, gust_tau_max, ins, ins_scale, oracle, s_act_el, s_act_pwm, course_mode,
+    # wind_est, p_hover, hover_r
+    cfg = [1.0, a.p_start_zero, a.act_el, a.act_pwm, 1, 1.0, a.max_steps, a.seed, a.ground, a.ground_max,
            a.max_pos_err, 1, 1, a.w20_max, a.wind_pow, 10.0, 6.0, 8.0, 5.0, 0.1, 0.6, 1, a.ins_scale, 0,
-           a.s_act_el, a.s_act_pwm, a.course_mode, a.wind_est]
+           a.s_act_el, a.s_act_pwm, a.course_mode, a.wind_est, a.p_hover, a.hover_r]
     env = Envs(a.lib, a.n, cfg)
     teacher = MinGRUPolicy(env.n_tobs, 4, a.t_hidden, a.t_layers).to(dev)
     teacher.load_flat(np.fromfile(a.teacher, np.float32))

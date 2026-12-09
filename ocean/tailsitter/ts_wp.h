@@ -103,6 +103,19 @@ static inline int wp_crossed(const WPSet *w, int g, const real *p0, const real *
     return 1;
 }
 
+// after crossing gate g at p: the next gate, past any close one (within 4 m) whose plane p is
+// already beyond -- a sharp turn just after a gate can carry the airframe through the next
+// plane sideways, and a gate that can only be crossed from behind would hold it there
+static inline int wp_advance(const WPSet *w, int g, const real *p) {
+    g = wp_next(w, g);
+    for (int i = 0; i < 2; i++) {
+        real d[3] = {p[0] - w->p[g][0], p[1] - w->p[g][1], p[2] - w->p[g][2]};
+        if (wp_side(w, g, p) < 0.0 || ts_dot(d, d) > 16.0) break;
+        g = wp_next(w, g);
+    }
+    return g;
+}
+
 // the next gate for an airframe at x on the planned lap at time t (s): the first
 // the lap reaches after t, past any whose plane x is already beyond
 static inline int wp_gate_at(const WPSet *w, real t, const real *x) {
