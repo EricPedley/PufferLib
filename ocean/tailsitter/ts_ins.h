@@ -217,6 +217,25 @@ static void ts_ins_init(TSIns *e, const TSInsParam *p, const ins_real pos[3], co
 #endif
 }
 
+// out = F M for the predict's F (identity but for: p rows += dt v rows; v rows += Fv over th, ba;
+// th rows = Ft th - dt bg)
+static void ins_fmul(ins_real M[INS_N][INS_N], ins_real out[INS_N][INS_N], ins_real dt,
+                     const ins_real Fv[3][6], const ins_real Ft[3][3]) {
+    for (int r = 0; r < INS_N; r++)
+        for (int c = 0; c < INS_N; c++) out[r][c] = M[r][c];
+    for (int i = 0; i < 3; i++)
+        for (int c = 0; c < INS_N; c++) {
+            out[i][c] = M[i][c] + dt * M[3 + i][c];
+            ins_real v = M[3 + i][c], t = -dt * M[9 + i][c];
+            for (int j = 0; j < 3; j++) {
+                v += Fv[i][j] * M[6 + j][c] + Fv[i][3 + j] * M[12 + j][c];
+                t += Ft[i][j] * M[6 + j][c];
+            }
+            out[3 + i][c] = v;
+            out[6 + i][c] = t;
+        }
+}
+
 // the IMU over one step dt
 static void ts_ins_predict(TSIns *e, const ins_real gyro[3], const ins_real acc[3], ins_real dt) {
     ins_real R[3][3], om[3], f[3];
@@ -235,37 +254,26 @@ static void ts_ins_predict(TSIns *e, const ins_real gyro[3], const ins_real acc[
     ins_qrotvec(e->q, th);
     // covariance: F = I + A dt, blocks [p v th bg ba]:
     //   dp/dv = I; dv/dth = -R [f]x; dv/dba = -R; dth/dth = -[om]x; dth/dbg = -I
+    // P <- F P F^T, F applied by its few non-identity blocks (a flight controller's budget)
     ins_real Rf[3][3];                     // R [f]x
     const ins_real fx[3][3] = {{0, -f[2], f[1]}, {f[2], 0, -f[0]}, {-f[1], f[0], 0}};
     for (int i = 0; i < 3; i++)
         for (int j = 0; j < 3; j++) Rf[i][j] = R[i][0] * fx[0][j] + R[i][1] * fx[1][j] + R[i][2] * fx[2][j];
-    ins_real F[INS_N][INS_N], T[INS_N][INS_N];
-    memset(F, 0, sizeof(F));
-    for (int i = 0; i < INS_N; i++) F[i][i] = 1;
-    for (int i = 0; i < 3; i++) {
-        F[i][3 + i] = dt;
-        F[6 + i][9 + i] = -dt;
-        for (int j = 0; j < 3; j++) {
-            F[3 + i][6 + j] = -Rf[i][j] * dt;
-            F[3 + i][12 + j] = -R[i][j] * dt;
-        }
-    }
+    ins_real Fv[3][6], Ft[3][3];           // F's v rows over th, ba; its th rows over th
     const ins_real omx[3][3] = {{0, -om[2], om[1]}, {om[2], 0, -om[0]}, {-om[1], om[0], 0}};
     for (int i = 0; i < 3; i++)
-        for (int j = 0; j < 3; j++) F[6 + i][6 + j] -= omx[i][j] * dt;
-    // T = F P, P = T F^T (+ Q)
-    for (int i = 0; i < INS_N; i++)
-        for (int j = 0; j < INS_N; j++) {
-            ins_real s = 0;
-            for (int k = 0; k < INS_N; k++) s += F[i][k] * e->P[k][j];
-            T[i][j] = s;
+        for (int j = 0; j < 3; j++) {
+            Fv[i][j] = -Rf[i][j] * dt;
+            Fv[i][3 + j] = -R[i][j] * dt;
+            Ft[i][j] = (i == j ? 1.0f : 0.0f) - omx[i][j] * dt;
         }
+    ins_real T[INS_N][INS_N], U[INS_N][INS_N];
+    ins_fmul(e->P, T, dt, Fv, Ft);         // T = F P
+    for (int i = 0; i < INS_N; i++)        // U = F T^T = (T F^T)^T, symmetric
+        for (int j = 0; j < INS_N; j++) U[i][j] = T[j][i];
+    ins_fmul(U, T, dt, Fv, Ft);
     for (int i = 0; i < INS_N; i++)
-        for (int j = i; j < INS_N; j++) {
-            ins_real s = 0;
-            for (int k = 0; k < INS_N; k++) s += T[i][k] * F[j][k];
-            e->P[i][j] = e->P[j][i] = s;
-        }
+        for (int j = i; j < INS_N; j++) e->P[i][j] = e->P[j][i] = T[j][i];
     const ins_real qv = e->p.acc_noise * dt, qth = e->p.gyro_noise * dt;
     const ins_real qbg = 1e-5f * dt, qba = 1e-3f * dt;    // slow bias walks: the filter keeps listening
     for (int i = 0; i < 3; i++) {
@@ -378,22 +386,11 @@ static void ts_ins_aero(TSIns *e, const ins_real rpm[2], const ins_real d_lr[2])
             ins_real K[INS_N];
             for (int i = 0; i < INS_N; i++) K[i] = (i >= 15) ? PH[i] / S : 0.0f;
             for (int i = 0; i < INS_N; i++) dx[i] += K[i] * y;
-            // P = (I - K H) P (I - K H)^T + K r K^T  (Joseph: K is not the optimal gain)
-            ins_real A[INS_N][INS_N], B2[INS_N][INS_N];
+            // P = (I - K H) P (I - K H)^T + K r K^T  (Joseph: K is not the optimal gain), which
+            // with PH = P H^T and S = H PH + r is P - K PH^T - PH K^T + S K K^T
             for (int i = 0; i < INS_N; i++)
-                for (int j = 0; j < INS_N; j++) A[i][j] = (i == j ? 1.0f : 0.0f) - K[i] * H[m][j];
-            for (int i = 0; i < INS_N; i++)
-                for (int j = 0; j < INS_N; j++) {
-                    ins_real a = 0;
-                    for (int k = 0; k < INS_N; k++) a += A[i][k] * e->P[k][j];
-                    B2[i][j] = a;
-                }
-            for (int i = 0; i < INS_N; i++)
-                for (int j = 0; j < INS_N; j++) {
-                    ins_real a = K[i] * r * K[j];
-                    for (int k = 0; k < INS_N; k++) a += B2[i][k] * A[j][k];
-                    e->P[i][j] = a;
-                }
+                for (int j = i; j < INS_N; j++)
+                    e->P[i][j] = e->P[j][i] = e->P[i][j] - K[i] * PH[j] - PH[i] * K[j] + S * K[i] * K[j];
             continue;
         }
         for (int i = 0; i < INS_N; i++) dx[i] += PH[i] / S * y;
