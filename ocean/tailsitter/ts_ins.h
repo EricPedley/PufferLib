@@ -190,6 +190,9 @@ typedef struct {
     ins_real hp[INS_HIST][3], hv[INS_HIST][3];   // past estimates (the GPS delay)
     int head;
     ins_real om[3];                        // the last bias-corrected body rate
+    // the predict's work space, here rather than on the stack: a flight controller's is 2 KB
+    // (the Betaflight build reset in flight the first time the EKF ran with them local)
+    ins_real scrT[INS_N][INS_N], scrU[INS_N][INS_N];
 } TSIns;
 
 // start from an estimate (p, v, q) with these 1-sigma uncertainties
@@ -267,7 +270,7 @@ static void ts_ins_predict(TSIns *e, const ins_real gyro[3], const ins_real acc[
             Fv[i][3 + j] = -R[i][j] * dt;
             Ft[i][j] = (i == j ? 1.0f : 0.0f) - omx[i][j] * dt;
         }
-    ins_real T[INS_N][INS_N], U[INS_N][INS_N];
+    ins_real (*T)[INS_N] = e->scrT, (*U)[INS_N] = e->scrU;
     ins_fmul(e->P, T, dt, Fv, Ft);         // T = F P
     for (int i = 0; i < INS_N; i++)        // U = F T^T = (T F^T)^T, symmetric
         for (int j = 0; j < INS_N; j++) U[i][j] = T[j][i];
