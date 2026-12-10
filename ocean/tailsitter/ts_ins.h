@@ -35,6 +35,9 @@
 #define TS_INS_X double          // the true / plant state's element type (the env's real)
 #endif
 typedef TS_INS_X ins_x;
+#ifndef TS_INS_HOT
+#define TS_INS_HOT                 // (a flight controller builds its hot paths for speed)
+#endif
 typedef TS_INS_REAL ins_real;
 
 #define INS_N 18           // p v th bg ba wind (world, the airflow's velocity)
@@ -222,7 +225,7 @@ static void ts_ins_init(TSIns *e, const TSInsParam *p, const ins_real pos[3], co
 
 // out = F M for the predict's F (identity but for: p rows += dt v rows; v rows += Fv over th, ba;
 // th rows = Ft th - dt bg)
-static void ins_fmul(ins_real M[INS_N][INS_N], ins_real out[INS_N][INS_N], ins_real dt,
+TS_INS_HOT static void ins_fmul(ins_real M[INS_N][INS_N], ins_real out[INS_N][INS_N], ins_real dt,
                      const ins_real Fv[3][6], const ins_real Ft[3][3]) {
     for (int r = 0; r < INS_N; r++)
         for (int c = 0; c < INS_N; c++) out[r][c] = M[r][c];
@@ -240,7 +243,7 @@ static void ins_fmul(ins_real M[INS_N][INS_N], ins_real out[INS_N][INS_N], ins_r
 }
 
 // the IMU over one step dt
-static void ts_ins_predict(TSIns *e, const ins_real gyro[3], const ins_real acc[3], ins_real dt) {
+TS_INS_HOT static void ts_ins_predict(TSIns *e, const ins_real gyro[3], const ins_real acc[3], ins_real dt) {
     ins_real R[3][3], om[3], f[3];
     for (int i = 0; i < 3; i++) { om[i] = gyro[i] - e->bg[i]; f[i] = acc[i] - e->ba[i]; e->om[i] = om[i]; }
     for (int i = 0; i < 3; i++) e->acc_sum[i] += acc[i];
@@ -309,7 +312,7 @@ static void ts_ins_inject(TSIns *e, const ins_real *dx) {
 
 // the force model's specific force (body x, z) at velocity v, attitude q, wind w, with the
 // accel bias ba: what the accelerometer should read
-static void ts_ins_fpred(const TSIns *e, const ins_real v[3], const ins_real q[4], const ins_real w[3],
+TS_INS_HOT static void ts_ins_fpred(const TSIns *e, const ins_real v[3], const ins_real q[4], const ins_real w[3],
                          const ins_real ba[3], const ins_real rpm[2], const ins_real d_lr[2], ins_real out[2]) {
     const TSAeroModel *m = &e->am;
     ins_real R[3][3], va[3], vb[3];
@@ -340,7 +343,7 @@ static void ts_ins_fpred(const TSIns *e, const ins_real v[3], const ins_real q[4
 // model's prediction (body x and z), the Jacobian by finite differences over v, the
 // attitude, the wind and the accel bias -- the wind becomes observable (ArduPilot EKF3's
 // drag fusion, with this airframe's lift and thrust too)
-static void ts_ins_aero(TSIns *e, const ins_real rpm[2], const ins_real d_lr[2]) {
+TS_INS_HOT static void ts_ins_aero(TSIns *e, const ins_real rpm[2], const ins_real d_lr[2]) {
     if (e->n_acc == 0) return;
     ins_real z[2] = {e->acc_sum[0] / e->n_acc, e->acc_sum[2] / e->n_acc};
     // the model's error per axis (fit_force.py's held-out residual: x 0.17, z 0.85 m/s^2, with margin)
@@ -405,7 +408,7 @@ static void ts_ins_aero(TSIns *e, const ins_real rpm[2], const ins_real d_lr[2])
 
 // a GPS fix gps_delay steps old: the innovation against the estimate of then,
 // the correction applied now (sequential scalar updates: no matrix inverse)
-static void ts_ins_gps(TSIns *e, const ins_real gp[3], const ins_real gv[3]) {
+TS_INS_HOT static void ts_ins_gps(TSIns *e, const ins_real gp[3], const ins_real gv[3]) {
     const int k = (e->head - e->p.gps_delay + INS_HIST) % INS_HIST;
     ins_real dx[INS_N];
     memset(dx, 0, sizeof(dx));
