@@ -202,6 +202,7 @@ typedef struct {
     // the GPS's correction between ts_ins_gps_part calls
     ins_real aero_z[2], aero_r[2], aero_h0[2];
     int aero_pending;
+    ins_real pr_R[3][3], pr_f[3];          // the predict's attitude and specific force, for its covariance part
     ins_real scrGdx[INS_N];
 } TSIns;
 
@@ -250,8 +251,8 @@ TS_INS_HOT static void ins_fmul(ins_real M[INS_N][INS_N], ins_real out[INS_N][IN
 }
 
 // the IMU over one step dt
-TS_INS_HOT static void ts_ins_predict(TSIns *e, const ins_real gyro[3], const ins_real acc[3], ins_real dt) {
-    ins_real R[3][3], om[3], f[3];
+TS_INS_HOT static void ts_ins_predict_state(TSIns *e, const ins_real gyro[3], const ins_real acc[3], ins_real dt) {
+    ins_real (*R)[3] = e->pr_R, om[3], *f = e->pr_f;
     for (int i = 0; i < 3; i++) { om[i] = gyro[i] - e->bg[i]; f[i] = acc[i] - e->ba[i]; e->om[i] = om[i]; }
     for (int i = 0; i < 3; i++) e->acc_sum[i] += acc[i];
     e->n_acc++;
@@ -265,9 +266,14 @@ TS_INS_HOT static void ts_ins_predict(TSIns *e, const ins_real gyro[3], const in
     }
     const ins_real th[3] = {om[0] * dt, om[1] * dt, om[2] * dt};
     ins_qrotvec(e->q, th);
+}
+
+// the predict's covariance in two parts: 0 T = F P (and its transpose), 1 F T^T, the noise, the history
+TS_INS_HOT static void ts_ins_predict_cov(TSIns *e, ins_real dt, int part) {
     // covariance: F = I + A dt, blocks [p v th bg ba]:
     //   dp/dv = I; dv/dth = -R [f]x; dv/dba = -R; dth/dth = -[om]x; dth/dbg = -I
     // P <- F P F^T, F applied by its few non-identity blocks (a flight controller's budget)
+    const ins_real (*R)[3] = (const ins_real (*)[3])e->pr_R, *f = e->pr_f, *om = e->om;
     ins_real Rf[3][3];                     // R [f]x
     const ins_real fx[3][3] = {{0, -f[2], f[1]}, {f[2], 0, -f[0]}, {-f[1], f[0], 0}};
     for (int i = 0; i < 3; i++)
@@ -281,9 +287,12 @@ TS_INS_HOT static void ts_ins_predict(TSIns *e, const ins_real gyro[3], const in
             Ft[i][j] = (i == j ? 1.0f : 0.0f) - omx[i][j] * dt;
         }
     ins_real (*T)[INS_N] = e->scrT, (*U)[INS_N] = e->scrU;
-    ins_fmul(e->P, T, dt, Fv, Ft);         // T = F P
-    for (int i = 0; i < INS_N; i++)        // U = F T^T = (T F^T)^T, symmetric
-        for (int j = 0; j < INS_N; j++) U[i][j] = T[j][i];
+    if (part == 0) {
+        ins_fmul(e->P, T, dt, Fv, Ft);     // T = F P
+        for (int i = 0; i < INS_N; i++)    // U = F T^T = (T F^T)^T, symmetric
+            for (int j = 0; j < INS_N; j++) U[i][j] = T[j][i];
+        return;
+    }
     ins_fmul(U, T, dt, Fv, Ft);
     for (int i = 0; i < INS_N; i++)
         for (int j = i; j < INS_N; j++) e->P[i][j] = e->P[j][i] = T[j][i];
@@ -299,6 +308,13 @@ TS_INS_HOT static void ts_ins_predict(TSIns *e, const ins_real gyro[3], const in
     }
     e->head = (e->head + 1) % INS_HIST;
     for (int i = 0; i < 3; i++) { e->hp[e->head][i] = e->pos[i]; e->hv[e->head][i] = e->vel[i]; }
+}
+
+// the IMU predict: the states, then the covariance (a flight controller runs the parts apart)
+static void ts_ins_predict(TSIns *e, const ins_real gyro[3], const ins_real acc[3], ins_real dt) {
+    ts_ins_predict_state(e, gyro, acc, dt);
+    ts_ins_predict_cov(e, dt, 0);
+    ts_ins_predict_cov(e, dt, 1);
 }
 
 // apply an error-state correction; shift the stored past by the position / velocity part too
@@ -350,7 +366,7 @@ TS_INS_HOT static void ts_ins_fpred(const TSIns *e, const ins_real v[3], const i
 // model's prediction (body x and z), the Jacobian by finite differences over v, the
 // attitude, the wind and the accel bias -- the wind becomes observable (ArduPilot EKF3's
 // drag fusion, with this airframe's lift and thrust too); in parts: begin (the measurement, the
-// prediction), the Jacobian's columns, the update
+// prediction), the Jacobian's columns, each measurement's update, the correction
 TS_INS_HOT static void ts_ins_aero_begin(TSIns *e, const ins_real rpm[2], const ins_real d_lr[2]) {
     e->aero_pending = 0;
     if (e->n_acc == 0) return;
@@ -392,43 +408,54 @@ TS_INS_HOT static void ts_ins_aero_jac(TSIns *e, const ins_real rpm[2], const in
     }
 }
 
-TS_INS_HOT static void ts_ins_aero_update(TSIns *e) {
+// the update in parts: each measurement (body x, z), then the correction
+TS_INS_HOT static void ts_ins_aero_meas(TSIns *e, int m) {
     if (!e->aero_pending) return;
-    e->aero_pending = 0;
     ins_real (*H)[INS_N] = e->scrH;
     const ins_real *h0 = e->aero_h0, *z = e->aero_z, *rr = e->aero_r;
-    H[0][12] = 1.0f;                        // the bias reads straight through
-    H[1][14] = 1.0f;
     ins_real *dx = e->scrDx;
-    memset(e->scrDx, 0, sizeof(e->scrDx));
-    for (int m = 0; m < 2; m++) {
-        const ins_real r = rr[m];
-        ins_real *PH = e->scrPH, S = r, y = z[m] - h0[m];
-        for (int i = 0; i < INS_N; i++) y -= H[m][i] * dx[i];
-        for (int i = 0; i < INS_N; i++) {
-            ins_real a = 0;
-            for (int j = 0; j < INS_N; j++) a += e->P[i][j] * H[m][j];
-            PH[i] = a;
-        }
-        for (int i = 0; i < INS_N; i++) S += H[m][i] * PH[i];
-        if (y * y > 25.0f * S) continue;    // a 5-sigma outlier (a stall the model doesn't know)
-        if (e->aero_wind_only) {
-            // a Schmidt-style update: the gain only on the wind; the others keep their covariance
-            ins_real *K = e->scrK;
-            for (int i = 0; i < INS_N; i++) K[i] = (i >= 15) ? PH[i] / S : 0.0f;
-            for (int i = 0; i < INS_N; i++) dx[i] += K[i] * y;
-            // P = (I - K H) P (I - K H)^T + K r K^T  (Joseph: K is not the optimal gain), which
-            // with PH = P H^T and S = H PH + r is P - K PH^T - PH K^T + S K K^T
-            for (int i = 0; i < INS_N; i++)
-                for (int j = i; j < INS_N; j++)
-                    e->P[i][j] = e->P[j][i] = e->P[i][j] - K[i] * PH[j] - PH[i] * K[j] + S * K[i] * K[j];
-            continue;
-        }
-        for (int i = 0; i < INS_N; i++) dx[i] += PH[i] / S * y;
-        for (int i = 0; i < INS_N; i++)
-            for (int j = 0; j < INS_N; j++) e->P[i][j] -= PH[i] * PH[j] / S;
+    if (m == 0) {
+        H[0][12] = 1.0f;                    // the bias reads straight through
+        H[1][14] = 1.0f;
+        memset(e->scrDx, 0, sizeof(e->scrDx));
     }
-    ts_ins_inject(e, dx);
+    const ins_real r = rr[m];
+    ins_real *PH = e->scrPH, S = r, y = z[m] - h0[m];
+    for (int i = 0; i < INS_N; i++) y -= H[m][i] * dx[i];
+    for (int i = 0; i < INS_N; i++) {
+        ins_real a = 0;
+        for (int j = 0; j < INS_N; j++) a += e->P[i][j] * H[m][j];
+        PH[i] = a;
+    }
+    for (int i = 0; i < INS_N; i++) S += H[m][i] * PH[i];
+    if (y * y > 25.0f * S) return;          // a 5-sigma outlier (a stall the model doesn't know)
+    if (e->aero_wind_only) {
+        // a Schmidt-style update: the gain only on the wind; the others keep their covariance
+        ins_real *K = e->scrK;
+        for (int i = 0; i < INS_N; i++) K[i] = (i >= 15) ? PH[i] / S : 0.0f;
+        for (int i = 0; i < INS_N; i++) dx[i] += K[i] * y;
+        // P = (I - K H) P (I - K H)^T + K r K^T  (Joseph: K is not the optimal gain), which
+        // with PH = P H^T and S = H PH + r is P - K PH^T - PH K^T + S K K^T
+        for (int i = 0; i < INS_N; i++)
+            for (int j = i; j < INS_N; j++)
+                e->P[i][j] = e->P[j][i] = e->P[i][j] - K[i] * PH[j] - PH[i] * K[j] + S * K[i] * K[j];
+        return;
+    }
+    for (int i = 0; i < INS_N; i++) dx[i] += PH[i] / S * y;
+    for (int i = 0; i < INS_N; i++)
+        for (int j = 0; j < INS_N; j++) e->P[i][j] -= PH[i] * PH[j] / S;
+}
+
+TS_INS_HOT static void ts_ins_aero_finish(TSIns *e) {
+    if (!e->aero_pending) return;
+    e->aero_pending = 0;
+    ts_ins_inject(e, e->scrDx);
+}
+
+static void ts_ins_aero_update(TSIns *e) {
+    ts_ins_aero_meas(e, 0);
+    ts_ins_aero_meas(e, 1);
+    ts_ins_aero_finish(e);
 }
 
 // all of it at once
