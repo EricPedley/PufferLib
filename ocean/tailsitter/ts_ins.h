@@ -196,6 +196,7 @@ typedef struct {
     // the predict's work space, here rather than on the stack: a flight controller's is 2 KB
     // (the Betaflight build reset in flight the first time the EKF ran with them local)
     ins_real scrT[INS_N][INS_N], scrU[INS_N][INS_N];
+    ins_real scrH[2][INS_N], scrDx[INS_N], scrPH[INS_N], scrK[INS_N];   // the force-model update's
 } TSIns;
 
 // start from an estimate (p, v, q) with these 1-sigma uncertainties
@@ -353,8 +354,8 @@ TS_INS_HOT static void ts_ins_aero(TSIns *e, const ins_real rpm[2], const ins_re
     e->acc_sum[0] = e->acc_sum[1] = e->acc_sum[2] = 0.0f;
     e->n_acc = 0;
     if (!e->aero_on) return;
-    ins_real h0[2], H[2][INS_N];
-    memset(H, 0, sizeof(H));
+    ins_real h0[2], (*H)[INS_N] = e->scrH;
+    memset(e->scrH, 0, sizeof(e->scrH));
     ts_ins_fpred(e, e->vel, e->q, e->wind, e->ba, rpm, d_lr, h0);
     const ins_real eps = 1e-2f;
     for (int k = 0; k < 3; k++) {
@@ -374,11 +375,11 @@ TS_INS_HOT static void ts_ins_aero(TSIns *e, const ins_real rpm[2], const ins_re
     }
     H[0][12] = 1.0f;                        // the bias reads straight through
     H[1][14] = 1.0f;
-    ins_real dx[INS_N];
-    memset(dx, 0, sizeof(dx));
+    ins_real *dx = e->scrDx;
+    memset(e->scrDx, 0, sizeof(e->scrDx));
     for (int m = 0; m < 2; m++) {
         const ins_real r = rr[m];
-        ins_real PH[INS_N], S = r, y = z[m] - h0[m];
+        ins_real *PH = e->scrPH, S = r, y = z[m] - h0[m];
         for (int i = 0; i < INS_N; i++) y -= H[m][i] * dx[i];
         for (int i = 0; i < INS_N; i++) {
             ins_real a = 0;
@@ -389,7 +390,7 @@ TS_INS_HOT static void ts_ins_aero(TSIns *e, const ins_real rpm[2], const ins_re
         if (y * y > 25.0f * S) continue;    // a 5-sigma outlier (a stall the model doesn't know)
         if (e->aero_wind_only) {
             // a Schmidt-style update: the gain only on the wind; the others keep their covariance
-            ins_real K[INS_N];
+            ins_real *K = e->scrK;
             for (int i = 0; i < INS_N; i++) K[i] = (i >= 15) ? PH[i] / S : 0.0f;
             for (int i = 0; i < INS_N; i++) dx[i] += K[i] * y;
             // P = (I - K H) P (I - K H)^T + K r K^T  (Joseph: K is not the optimal gain), which
