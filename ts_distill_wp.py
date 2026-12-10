@@ -118,13 +118,20 @@ def evaluate(a, env, teacher, student, dev):
     ht, hs = teacher.zero_state(a.n, dev), student.zero_state(a.n, dev)
     steps = crashes = ends = gates = 0
     errs = []
+    ph, hold = np.zeros(a.n, np.int64), np.zeros((a.n, 4), np.float32)
     with torch.no_grad():
         for _ in range(a.eval * a.T):
             to, so = env.obs()
             mt, _, ht = teacher.step(torch.as_tensor(to, device=dev), ht)
-            ms, _, hs = student.step(torch.as_tensor(so, device=dev), hs)
-            out = env.step(torch.tanh(ms).cpu().numpy(), torch.tanh(mt).cpu().numpy(), who)
+            ms, _, hn = student.step(torch.as_tensor(so, device=dev), hs)
+            dec = ph % a.decim == 0
+            md = torch.as_tensor(dec, device=dev)[None, :, None]
+            hs = torch.where(md, hn, hs)
+            hold[dec] = torch.tanh(ms).cpu().numpy()[dec]
+            out = env.step(hold, torch.tanh(mt).cpu().numpy(), who)
             done = out[:, 0] > 0
+            ph += 1
+            ph[done] = 0
             steps += a.n
             crashes += int(out[done, 1].sum())
             ends += int(done.sum())
@@ -180,6 +187,8 @@ def main():
     ap.add_argument("--p-start-zero", type=float, default=0.15, help="episodes from the start of the lap (else mid-lap)")
     ap.add_argument("--p-hover", type=float, default=0.0, help="of those, the share engaging from a pilot's hover near the start")
     ap.add_argument("--hover-r", type=float, default=6.0, help="the hover's horizontal offset from the start, at most (m)")
+    ap.add_argument("--decim", type=int, default=1, help="the student decides every this many env steps (4 ms each), "
+                    "holding its action between; the teacher still labels at every step")
     a = ap.parse_args()
     torch.manual_seed(a.seed)
     np.random.seed(a.seed)
@@ -202,6 +211,7 @@ def main():
     opt = torch.optim.Adam(student.parameters(), lr=a.lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, a.iters, eta_min=a.lr * 0.05)
     ht, hs = teacher.zero_state(a.n, dev), student.zero_state(a.n, dev)
+    ph, hold = np.zeros(a.n, np.int64), np.zeros((a.n, 4), np.float32)   # steps since the episode's start; the student's held action
     data = []
     print(f"teacher obs {env.n_tobs}, student obs {env.n_obs}, student {a.layers} x {a.hidden} ({n_par} weights), {a.n} envs x {a.T} steps / iteration",
           flush=True)
@@ -215,6 +225,7 @@ def main():
         O = np.zeros((a.T, a.n, env.n_obs), np.float32)
         Y = np.zeros((a.T, a.n, 4), np.float32)
         D = np.zeros((a.T, a.n), np.float32)
+        M = np.zeros((a.T, a.n), np.float32)
         h0 = hs.clone()
         S = {0: [0, 0, 0], 1: [0, 0, 0]}        # steps, episodes ended, crashes
         G = [0.0, 0.0]                          # gates crossed (true position)
@@ -223,13 +234,18 @@ def main():
             for k in range(a.T):
                 to, so = env.obs()
                 O[k], D[k] = so, new
+                dec = ph % a.decim == 0
+                M[k] = dec
                 mt, _, ht = teacher.step(torch.as_tensor(to, device=dev), ht)
-                ms, _, hs = student.step(torch.as_tensor(so, device=dev), hs)
+                ms, _, hn = student.step(torch.as_tensor(so, device=dev), hs)
+                hs = torch.where(torch.as_tensor(dec, device=dev)[None, :, None], hn, hs)
                 a_t = torch.tanh(mt).cpu().numpy()
-                a_s = torch.tanh(ms).cpu().numpy()
+                hold[dec] = torch.tanh(ms).cpu().numpy()[dec]
                 Y[k] = env.targets(a_t)
-                out = env.step(a_s, a_t, who)
+                out = env.step(hold, a_t, who)
                 done = out[:, 0] > 0
+                ph += 1
+                ph[done] = 0
                 G[0] += float(out[who == 0, 2].sum()); G[1] += float(out[who == 1, 2].sum())
                 for w in (0, 1):
                     S[w][0] += int((who == w).sum())
@@ -239,21 +255,24 @@ def main():
                 if done.any():
                     m = torch.as_tensor(~done, device=dev, dtype=torch.float32)[None, :, None]
                     ht, hs = ht * m, hs * m
-        data.append((torch.as_tensor(O, device=dev), torch.as_tensor(Y, device=dev), torch.as_tensor(D, device=dev), h0))
+        data.append((torch.as_tensor(O, device=dev), torch.as_tensor(Y, device=dev), torch.as_tensor(D, device=dev),
+                     torch.as_tensor(M, device=dev), h0))
         data = data[-a.keep:]
         t1 = time.time()
         losses = []
         for _ in range(a.grad_steps):
             j = np.random.randint(len(data))
-            Oj, Yj, Dj, Hj = data[j]
+            Oj, Yj, Dj, Mj, Hj = data[j]
             idx = torch.as_tensor(np.random.choice(a.n, min(a.batch, a.n), replace=False), device=dev)
             h = Hj[:, idx].detach()
             loss = 0.0
             for k in range(a.T):
                 h = h * (1 - Dj[k, idx])[None, :, None]
-                mean, _, h = student.step(Oj[k, idx], h)
-                loss = loss + ((torch.tanh(mean) - Yj[k, idx]) ** 2).mean()
-            loss = loss / a.T
+                mean, _, hn = student.step(Oj[k, idx], h)
+                mk = Mj[k, idx]
+                h = torch.where(mk[None, :, None] > 0, hn, h)
+                loss = loss + (((torch.tanh(mean) - Yj[k, idx]) ** 2).mean(-1) * mk).sum()
+            loss = loss / Mj[:, idx].sum().clamp(min=1.0)
             opt.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
