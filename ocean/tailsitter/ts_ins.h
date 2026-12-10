@@ -197,6 +197,12 @@ typedef struct {
     // (the Betaflight build reset in flight the first time the EKF ran with them local)
     ins_real scrT[INS_N][INS_N], scrU[INS_N][INS_N];
     ins_real scrH[2][INS_N], scrDx[INS_N], scrPH[INS_N], scrK[INS_N];   // the force-model update's
+    // a force-model / GPS update in parts (a flight controller spreads them over its loop):
+    // the measurement, its noise and prediction between ts_ins_aero_begin / _jac / _update;
+    // the GPS's correction between ts_ins_gps_part calls
+    ins_real aero_z[2], aero_r[2], aero_h0[2];
+    int aero_pending;
+    ins_real scrGdx[INS_N];
 } TSIns;
 
 // start from an estimate (p, v, q) with these 1-sigma uncertainties
@@ -343,22 +349,33 @@ TS_INS_HOT static void ts_ins_fpred(const TSIns *e, const ins_real v[3], const i
 // fuse the force model: the accelerometer averaged since the last call against the
 // model's prediction (body x and z), the Jacobian by finite differences over v, the
 // attitude, the wind and the accel bias -- the wind becomes observable (ArduPilot EKF3's
-// drag fusion, with this airframe's lift and thrust too)
-TS_INS_HOT static void ts_ins_aero(TSIns *e, const ins_real rpm[2], const ins_real d_lr[2]) {
+// drag fusion, with this airframe's lift and thrust too); in parts: begin (the measurement, the
+// prediction), the Jacobian's columns, the update
+TS_INS_HOT static void ts_ins_aero_begin(TSIns *e, const ins_real rpm[2], const ins_real d_lr[2]) {
+    e->aero_pending = 0;
     if (e->n_acc == 0) return;
-    ins_real z[2] = {e->acc_sum[0] / e->n_acc, e->acc_sum[2] / e->n_acc};
+    e->aero_z[0] = e->acc_sum[0] / e->n_acc;
+    e->aero_z[1] = e->acc_sum[2] / e->n_acc;
     // the model's error per axis (fit_force.py's held-out residual: x 0.17, z 0.85 m/s^2, with margin)
     const ins_real sx = e->am.use_feat ? 0.3f : e->aero_sigma, sz = e->am.use_feat ? 1.0f : e->aero_sigma;
     const ins_real an = e->p.acc_noise * e->p.acc_noise / e->n_acc;
-    const ins_real rr[2] = {sx * sx + an, sz * sz + an};
+    e->aero_r[0] = sx * sx + an;
+    e->aero_r[1] = sz * sz + an;
     e->acc_sum[0] = e->acc_sum[1] = e->acc_sum[2] = 0.0f;
     e->n_acc = 0;
     if (!e->aero_on) return;
-    ins_real h0[2], (*H)[INS_N] = e->scrH;
     memset(e->scrH, 0, sizeof(e->scrH));
-    ts_ins_fpred(e, e->vel, e->q, e->wind, e->ba, rpm, d_lr, h0);
+    ts_ins_fpred(e, e->vel, e->q, e->wind, e->ba, rpm, d_lr, e->aero_h0);
+    e->aero_pending = 1;
+}
+
+// the Jacobian's columns for the axes [k0, k1) (3: all)
+TS_INS_HOT static void ts_ins_aero_jac(TSIns *e, const ins_real rpm[2], const ins_real d_lr[2], int k0, int k1) {
+    if (!e->aero_pending) return;
+    ins_real (*H)[INS_N] = e->scrH;
+    const ins_real *h0 = e->aero_h0;
     const ins_real eps = 1e-2f;
-    for (int k = 0; k < 3; k++) {
+    for (int k = k0; k < k1; k++) {
         ins_real v[3] = {e->vel[0], e->vel[1], e->vel[2]}, w[3] = {e->wind[0], e->wind[1], e->wind[2]}, q[4];
         ins_real th[3] = {0, 0, 0}, h1[2];
         v[k] += eps;
@@ -373,6 +390,13 @@ TS_INS_HOT static void ts_ins_aero(TSIns *e, const ins_real rpm[2], const ins_re
         ts_ins_fpred(e, e->vel, q, e->wind, e->ba, rpm, d_lr, h1);
         H[0][6 + k] = (h1[0] - h0[0]) / eps; H[1][6 + k] = (h1[1] - h0[1]) / eps;
     }
+}
+
+TS_INS_HOT static void ts_ins_aero_update(TSIns *e) {
+    if (!e->aero_pending) return;
+    e->aero_pending = 0;
+    ins_real (*H)[INS_N] = e->scrH;
+    const ins_real *h0 = e->aero_h0, *z = e->aero_z, *rr = e->aero_r;
     H[0][12] = 1.0f;                        // the bias reads straight through
     H[1][14] = 1.0f;
     ins_real *dx = e->scrDx;
@@ -407,13 +431,18 @@ TS_INS_HOT static void ts_ins_aero(TSIns *e, const ins_real rpm[2], const ins_re
     ts_ins_inject(e, dx);
 }
 
-// a GPS fix gps_delay steps old: the innovation against the estimate of then,
-// the correction applied now (sequential scalar updates: no matrix inverse)
-TS_INS_HOT static void ts_ins_gps(TSIns *e, const ins_real gp[3], const ins_real gv[3]) {
+// all of it at once
+static void ts_ins_aero(TSIns *e, const ins_real rpm[2], const ins_real d_lr[2]) {
+    ts_ins_aero_begin(e, rpm, d_lr);
+    ts_ins_aero_jac(e, rpm, d_lr, 0, 3);
+    ts_ins_aero_update(e);
+}
+
+TS_INS_HOT static void ts_ins_gps_part(TSIns *e, const ins_real gp[3], const ins_real gv[3], int m0, int m1) {
     const int k = (e->head - e->p.gps_delay + INS_HIST) % INS_HIST;
-    ins_real dx[INS_N];
-    memset(dx, 0, sizeof(dx));
-    for (int m = 0; m < 6; m++) {
+    ins_real *dx = e->scrGdx;
+    if (m0 == 0) memset(e->scrGdx, 0, sizeof(e->scrGdx));
+    for (int m = m0; m < m1; m++) {
         const int s = m;                   // state index: p 0..2, v 3..5
         const int ax = m % 3;
         ins_real r;
@@ -437,7 +466,14 @@ TS_INS_HOT static void ts_ins_gps(TSIns *e, const ins_real gp[3], const ins_real
         for (int i = 0; i < INS_N; i++)
             for (int j = 0; j < INS_N; j++) e->P[i][j] -= K[i] * row[j];
     }
-    ts_ins_inject(e, dx);
+    if (m1 == 6) ts_ins_inject(e, dx);
+}
+
+// a GPS fix gps_delay steps old: the innovation against the estimate of then,
+// the correction applied now (sequential scalar updates: no matrix inverse); in parts:
+// the measurements [m0, m1) of p0 p1 p2 v0 v1 v2, the correction applied with the last
+static void ts_ins_gps(TSIns *e, const ins_real gp[3], const ins_real gv[3]) {
+    ts_ins_gps_part(e, gp, gv, 0, 6);
 }
 
 // the estimate in the plant's state layout (p, v, q, om; the rest from x_rest:
