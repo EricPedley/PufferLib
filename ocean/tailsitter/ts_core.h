@@ -47,6 +47,12 @@ struct Log {
     float max_err;
     float score;
     float dr;
+#ifdef TS_GATE
+    // gate racing (tailsitter.cu TS_GATE), counted as they happen (every step, not per ended
+    // episode -- the trainer only folds ended episodes, which until the runs are several episodes
+    // long are mostly crashes): seconds flown, gates, gates within 2 m, summed miss, crashes
+    float secs, gates, gates_good, gate_miss, crashes;
+#endif
     float n;
 };
 
@@ -528,7 +534,9 @@ static void ts_physics(Tailsitter *env, const real u[4]) {
 static void ts_end_episode(Tailsitter *env, int crashed) {
     Log *l = &env->log;
     real rms = sqrt(env->sum_e2 / (env->tick > 0 ? env->tick : 1));
-    l->episode_return += env->ret;
+#ifndef TS_GATE
+    l->episode_return += env->ret;           // (TS_GATE: the gate kernel logs its own return and score)
+#endif
     l->episode_length += env->tick;
     l->crash += crashed;
     l->survived += !crashed;
@@ -536,8 +544,10 @@ static void ts_end_episode(Tailsitter *env, int crashed) {
     if (!crashed) l->rms_err_survived += rms;
     l->max_err += env->max_e;
     // the sweep's objective: surviving first, tracking as the tiebreak
+#ifndef TS_GATE
     l->score += (crashed ? 0.0f : 1.0f) - 0.2f * (float)fmin(rms, 2.0);
     l->perf += (crashed ? 0.0f : 1.0f) - 0.2f * (float)fmin(rms, 2.0);
+#endif
     l->dr += env->dr;
     l->n += 1.0f;
 }

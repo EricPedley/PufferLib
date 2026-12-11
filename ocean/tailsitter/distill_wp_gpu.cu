@@ -194,11 +194,12 @@ __global__ void k_step(Env *E, const WPSet *WS, const float *as, const float *at
 __global__ void k_state(const Env *E, const int *gate, float *st, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    float *o = st + 22 * (size_t)i;
+    float *o = st + 23 * (size_t)i;
     for (int k = 0; k < 19; k++) o[k] = E[i].x[k];
     o[19] = gate[i];
     o[20] = ts_ref_idx(&E[i], 0);
     o[21] = E[i].tick;
+    o[22] = E[i].course;
 }
 
 #define B1(n) (((n) + 127) / 128), 128
@@ -249,7 +250,7 @@ int dl_init(int n, const char *path, const double *c) {
     CK(cudaMalloc(&d_at, sizeof(float) * n * 4));
     CK(cudaMalloc(&d_tgt, sizeof(float) * n * 4));
     CK(cudaMalloc(&d_out, sizeof(float) * n * 4));
-    CK(cudaMalloc(&d_state, sizeof(float) * n * 22));
+    CK(cudaMalloc(&d_state, sizeof(float) * n * 23));
     CK(cudaMalloc(&d_gate, sizeof(int) * n));
     CK(cudaMalloc(&d_who, sizeof(int) * n));
     CK(cudaMalloc(&d_sprev, sizeof(float) * n * TS_ATN));
@@ -307,9 +308,9 @@ void dl_step_d(const float *a_student, const float *a_teacher, const int *who, f
 void dl_state(double *out) {
     k_state<<<B1(N)>>>(d_E, d_gate, d_state, N);
     CK(cudaGetLastError());
-    float *h = (float *)malloc(sizeof(float) * N * 22);
-    CK(cudaMemcpy(h, d_state, sizeof(float) * N * 22, cudaMemcpyDeviceToHost));
-    for (int k = 0; k < N * 22; k++) out[k] = h[k];
+    float *h = (float *)malloc(sizeof(float) * N * 23);
+    CK(cudaMemcpy(h, d_state, sizeof(float) * N * 23, cudaMemcpyDeviceToHost));
+    for (int k = 0; k < N * 23; k++) out[k] = h[k];
     free(h);
 }
 
