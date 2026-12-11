@@ -9,7 +9,15 @@
 #include "plant.h"
 
 #define WP_K 3
-#define WP_OBS (7 * WP_K + 21)
+// (ablations, compile flags) WP_NOSPEED: no nominal speed per gate in the observation;
+// WP_HOLD_END: a hover-to-hover course -- past its last gate (the finish) the next gates are the
+// finish again (the observation's later slots repeat it) and the gate stays there, no second lap
+#ifdef WP_NOSPEED
+#define WP_GATE_OBS 6
+#else
+#define WP_GATE_OBS 7
+#endif
+#define WP_OBS (WP_GATE_OBS * WP_K + 21)
 #define WP_OBS_WIND (WP_OBS + 3)   // ... and the INS's wind estimate (body, /5 m/s)
 #define WP_MAX 64
 
@@ -86,7 +94,13 @@ static WPSet **wp_load_all(const char *path, const char *courses, int *n_out) {
     return w;
 }
 
-static inline int wp_next(const WPSet *w, int g) { return g + 1 < w->n ? g + 1 : 1; }
+static inline int wp_next(const WPSet *w, int g) {
+#ifdef WP_HOLD_END
+    return g + 1 < w->n ? g + 1 : g;
+#else
+    return g + 1 < w->n ? g + 1 : 1;
+#endif
+}
 
 static inline real wp_side(const WPSet *w, int g, const real *p) {
     real d[3] = {p[0] - w->p[g][0], p[1] - w->p[g][1], p[2] - w->p[g][2]};
@@ -121,7 +135,9 @@ static inline int wp_advance(const WPSet *w, int g, const real *p) {
 static inline int wp_gate_at(const WPSet *w, real t, const real *x) {
     int g = 1;
     while (g < w->n - 1 && w->t[g] <= t) g++;
+#ifndef WP_HOLD_END
     if (t >= w->t[w->n - 1]) g = 1;
+#endif
     for (int i = 0; i < 3 && wp_side(w, g, x) >= 0.0; i++) g = wp_next(w, g);
     return g;
 }
@@ -146,7 +162,9 @@ static void wp_obs(const WPSet *w, int g, const real *x, const real rpm_trim[2],
         for (int i = 0; i < 3; i++) o[j++] = (float)bv[i];
         WP_BODY(w->nrm[g], bv);
         for (int i = 0; i < 3; i++) o[j++] = (float)bv[i];
+#ifndef WP_NOSPEED
         o[j++] = (float)(w->v[g] / 10.0);
+#endif
         g = wp_next(w, g);
     }
     for (int i = 0; i < 3; i++) wv[i] = x[3 + i] / 10.0;

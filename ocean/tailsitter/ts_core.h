@@ -136,7 +136,15 @@ static inline real ts_logu(Tailsitter *env, real k, real f) {
 // --- reference ---------------------------------------------------------------------
 
 static inline int ts_ref_idx(const Tailsitter *env, int ahead) {
+#ifdef TS_REF_HOLD
+    // (the WP_HOLD_END distillation) the reference holds its end, the finish hover, instead of
+    // starting the lap again
+    // (k0 is then the plain offset, ts_ref_sync's possibly negative)
+    int k = env->k0 + env->tick + ahead;
+    return k < 0 ? 0 : (k < env->nref ? k : env->nref - 1);
+#else
     return (env->k0 + env->tick + ahead) % env->nref;
+#endif
 }
 static inline const real *ts_ref(const Tailsitter *env, int ahead) {
     return env->rpva + 9 * ts_ref_idx(env, ahead);
@@ -155,14 +163,23 @@ static void ts_ref_sync(Tailsitter *env) {
     real bd = 1e30;
     int dlo = cur < 60 ? -cur : -60;
     for (int d = dlo; d <= 250; d++) {
+#ifdef TS_REF_HOLD
+        if (cur + d >= n) break;          // the course ends (its finish is its start: never wrap onto it)
+        int k = cur + d;
+#else
         int k = (cur + d) % n;
+#endif
         const real *r = env->rpva + 9 * k;
         const real *xs = env->ins ? env->xe : env->x;     // where the airframe thinks it is
         real dd = (xs[0] - r[0]) * (xs[0] - r[0]) + (xs[1] - r[1]) * (xs[1] - r[1])
                 + (xs[2] - r[2]) * (xs[2] - r[2]);
         if (dd < bd) { bd = dd; best = k; }
     }
+#ifdef TS_REF_HOLD
+    env->k0 = best - env->tick;          // no wrap: ts_ref_idx clamps, so k0 must not encode a lap
+#else
     env->k0 = ((best - env->tick) % n + n) % n;
+#endif
 }
 
 // --- reset --------------------------------------------------------------------------
