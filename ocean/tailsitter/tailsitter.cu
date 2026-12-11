@@ -219,6 +219,19 @@ struct GateBufs {
 };
 #define GATE_EP 5
 #define GATE_GOOD_M 2.0f
+#define GATE_OFF_M 30.0f    // off the course: farther than this from the current leg ends the episode as a crash
+                            // (the tracking env's reference cutoff is off: a policy faster than the planner
+                            // outran the re-phased reference and was ended for it)
+
+// distance from p to the leg into gate g (from the previous gate; gate 0 is the start)
+__device__ static inline real gate_leg_dist(const WPSet *w, int g, const real *p) {
+    const real *a = w->p[g > 0 ? g - 1 : 0], *c = w->p[g];
+    real ab[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]}, ap[3] = {p[0] - a[0], p[1] - a[1], p[2] - a[2]};
+    real l2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+    real t = l2 > 1e-6f ? ts_clip((ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / l2, 0.0f, 1.0f) : 0.0f;
+    real d[3] = {ap[0] - t * ab[0], ap[1] - t * ab[1], ap[2] - t * ab[2]};
+    return sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+}
 static GateBufs g_gb;
 
 __device__ static inline const real *gview(const Env *e) { return e->ins ? e->xe : e->x; }
@@ -242,6 +255,7 @@ __global__ void ts_kgate_reset(Env *envs, obs_t *observations, float *rewards, f
     e->observations = b.tobs + (size_t)i * TS_OBS;
     e->rewards = rewards + i;
     e->terminals = terminals + i;
+    e->max_pos_err = 1e9f;          // the gate task's own off-course check (GATE_OFF_M) instead
     c_reset(e);
     gate_start(e, b, i);
     gate_obs(e, b, i, observations + (size_t)i * OBS_SIZE);
@@ -317,6 +331,12 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
             ts_step_end(e, s->acts, s->da2, s->a2);          // INS, ending, reset (its reward replaced)
             int term = terminals[i] > 0.0f;
             int crashed = term && e->log.n > n0 && e->log.crash > c0;
+            if (!term && gate_leg_dist(w, q->g, pt1) > GATE_OFF_M) {   // off the course: a crash
+                ts_end_episode(e, 1);
+                ts_reset(e);
+                terminals[i] = 1.0f;
+                term = crashed = 1;
+            }
             float r = e->w_pos * (float)(q->d0 - d1) - e->w_rate * (float)om2 - e->w_da * s->da2;
             float *ep = b.ep + GATE_EP * i;
             Log *l = &e->log;
