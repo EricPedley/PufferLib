@@ -154,3 +154,15 @@ void dl_step(const float *a_student, const float *a_teacher, const int *who, flo
         if (wp_crossed(W, g, pe0, view(e), &e1)) g_gate[i] = wp_advance(W, g, view(e));
     }
 }
+
+// (analysis) the true state (TS_NX... the first 19: p, v, q, om, elevons, rpm, pwm), the next gate,
+// the reference index, per env: out n x 22 doubles
+void dl_state(double *out) {
+    for (int i = 0; i < N; i++) {
+        double *o = out + 22 * (size_t)i;
+        for (int k = 0; k < 19; k++) o[k] = E[i].x[k];
+        o[19] = g_gate[i];
+        o[20] = ts_ref_idx(&E[i], 0);
+        o[21] = E[i].tick;
+    }
+}
