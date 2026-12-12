@@ -33,6 +33,7 @@ typedef struct {
     real cgX, cgZ, motor_y, motor_x_aft, motor_z, prop_diameter, slipstream_dev;
     real cl_max_re_gain, cl_max_ceiling, flap_effectiveness, flap_stall_deg, flap_sat_deg;
     real flap_clmax_keep, flap_post_fade_deg, cd0_w, cdmax, parasite_cda;
+    real body_side_cda, body_side_x, body_side_z;   // sideways (cross-flow) drag of the airframe: wing_jax.body_side_forces
     // plant
     real mass, I[3][3], arm[2][3], spin[2], yaw_scale, thrust_scale, servo_tau, servo_rate, emax;
     real kv, motor_r, motor_i0, Jp, D, ct[3], cp[3], Rb, I_av, vfull, esc_delay;
@@ -185,6 +186,11 @@ static TSModel *ts_load(const char *path) {
     TS_SC(prop_diameter); TS_SC(slipstream_dev); TS_SC(cl_max_re_gain); TS_SC(cl_max_ceiling);
     TS_SC(flap_effectiveness); TS_SC(flap_stall_deg); TS_SC(flap_sat_deg); TS_SC(flap_clmax_keep);
     TS_SC(flap_post_fade_deg); TS_SC(cd0_w); TS_SC(cdmax); TS_SC(parasite_cda);
+    {   // optional (files exported before it have none: no sideways drag beyond the wing's skin friction)
+        const double *b = ts_find(recs, nrec, "body_side_cda", 1), *bx = ts_find(recs, nrec, "body_side_x", 1),
+                     *bz = ts_find(recs, nrec, "body_side_z", 1);
+        m->body_side_cda = b ? b[0] : 0.0; m->body_side_x = bx ? bx[0] : 0.0; m->body_side_z = bz ? bz[0] : 0.0;
+    }
     TS_SC(mass); TS_SC(yaw_scale); TS_SC(thrust_scale); TS_SC(servo_tau); TS_SC(servo_rate); TS_SC(emax);
     TS_SC(kv); TS_SC(motor_r); TS_SC(motor_i0); TS_SC(Jp); TS_SC(D); TS_SC(Rb); TS_SC(I_av); TS_SC(vfull);
     TS_SC(esc_delay); TS_SC(ctrl_dt); TS_SC(lap_period);
@@ -332,6 +338,20 @@ static inline real ts_motor_torque(const TSPlant *p, real volts, real rpm) {
 
 static inline real ts_flap_fade(const TSModel *m, real a_curve, real a_s) {
     return ts_clip(1.0 - (fabs(a_curve) - a_s) / (m->flap_post_fade_deg * TS_D2R), 0.0, 1.0);
+}
+
+// The airframe moving along its span (sideslip): cross-flow drag on the side the body and the wing's
+// cut tips present, -0.5 rho |v_y| v_y body_side_cda, at (body_side_x fwd of the CG, 0, body_side_z
+// below it) -- the strips' spanwise flow gets only skin friction (wing_jax.body_side_forces)
+static inline void ts_body_side(const TSModel *m, const real vel[3], const real om[3], real F[3], real M[3]) {
+    const real r[3] = {m->body_side_x, 0.0, m->body_side_z};
+    real c[3];
+    ts_cross(om, r, c);
+    const real vy = vel[1] + c[1];
+    const real f[3] = {0.0, -0.5 * m->rho * fabs(vy) * vy * m->body_side_cda, 0.0};
+    real t[3];
+    ts_cross(r, f, t);
+    for (int a = 0; a < 3; a++) { F[a] += f[a]; M[a] += t[a]; }
 }
 
 static void ts_aero(const TSModel *m, const real vel[3], const real om[3], const real elev[2],
@@ -522,6 +542,7 @@ static void ts_aero(const TSModel *m, const real vel[3], const real om[3], const
     }
     real sp = sqrt(ts_dot(vel, vel));
     for (int a = 0; a < 3; a++) F[a] -= 0.5 * rho * sp * vel[a] * m->parasite_cda;
+    ts_body_side(m, vel, om, F, M);
     real mx = m->cgX - m->motor_x_aft;
     for (int i = 0; i < 2; i++) {
         real side = i == 0 ? 1.0 : -1.0;

@@ -200,6 +200,7 @@ __device__ static void ts_aero_warp(const TSModel *m, const real vel[3], const r
     M[1] += ts_wsum(My);
     real sp = sqrtf(ts_dot(vel, vel));
     for (int a = 0; a < 3; a++) F[a] -= 0.5f * rho * sp * vel[a] * m->parasite_cda;
+    ts_body_side(m, vel, om, F, M);
     real mx = m->cgX - m->motor_x_aft;
     for (int i = 0; i < 2; i++) {
         real side = i == 0 ? 1.0f : -1.0f;
