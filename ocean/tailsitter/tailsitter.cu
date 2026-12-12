@@ -229,6 +229,12 @@ struct GateBufs {
 // (Until 2026-12-12: a bonus only, max(0, 1 - d / 2 m); 4 m before 8de34392.)
 #define GATE_BONUS_M 2.0f
 #define GATE_MISS_CAP 3.0f
+// A hover-to-hover course's held finish, once crossed: w_alive x GATE_HOLD_RATE per second x
+// max(0, 1 - distance / GATE_HOLD_M) for staying on it -- the progress term alone pays an orbit at a
+// fixed radius as much as a hover (nothing), and gate_proc_v3 orbited ~8 m out at ~6 m/s.  The rate
+// is about the gate bonus a racing policy earns per second (~0.4 gates/s), so settling pays as racing.
+#define GATE_HOLD_RATE 0.5f
+#define GATE_HOLD_M 3.0f
 #define GATE_OFF_M 30.0f    // off the course: farther than this from the current leg ends the episode as a crash
                             // (the tracking env's reference cutoff is off: a policy faster than the planner
                             // outran the re-phased reference and was ended for it)
@@ -518,7 +524,9 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
                 real err = 0.0f, errt = 0.0f;
                 const int held = w->hold && q->g == w->n - 1 && b.fin[i];
                 if (held) {
-                    // the finish already crossed: it stays the gate, crossing it again earns nothing
+                    // the finish already crossed: it stays the gate, crossing it again earns nothing;
+                    // staying near it does
+                    r += e->w_alive * GATE_HOLD_RATE * e->m->ctrl_dt * fmaxf(0.0f, 1.0f - (float)d1 / GATE_HOLD_M);
                 } else if (wp_crossed(w, q->g, q->pe0, gview(e), &err)) {       // the estimate's crossing advances
                     if (w->hold && q->g == w->n - 1) b.fin[i] = 1;
                     if (!wp_crossed(w, q->g, q->pt0, pt1, &errt)) errt = err;
