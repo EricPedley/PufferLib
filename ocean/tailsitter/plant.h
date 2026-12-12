@@ -75,6 +75,9 @@ typedef struct {
 typedef struct {
     real mass, inertia[3], thrust, servo_tau, servo_rate, kv, motor_r, prop_inertia, elevon, bat_r, vfull;
     real wind[3], f_ext[3], m_ext[3];
+    // sideslip model errors (ts_core.h TS_DR_SIDESLIP): the sideways drag area's scale, and extra yaw and
+    // roll moments c q beta (m^3; beta the sideslip, q the dynamic pressure) -- 1, 0, 0 nominal
+    real side_k, cn_beta, cl_beta;
 } TSPerturb;
 
 // The model with an episode's parameters applied
@@ -82,6 +85,7 @@ typedef struct {
     const TSModel *m;
     real mass, I[3][3], Iinv[3][3], thrust_scale, servo_tau, servo_rate, kv, R, Jp, Rb, vfull, k_elev;
     real wind[3], f_ext[3], m_ext[3];
+    real side_k, cn_beta, cl_beta;
 } TSPlant;
 
 // --- file ------------------------------------------------------------------------------
@@ -301,6 +305,7 @@ static void ts_plant_init(TSPlant *p, const TSModel *m, const TSPerturb *d) {
     p->vfull = d->vfull;
     p->k_elev = d->elevon;
     for (int i = 0; i < 3; i++) { p->wind[i] = d->wind[i]; p->f_ext[i] = d->f_ext[i]; p->m_ext[i] = d->m_ext[i]; }
+    p->side_k = d->side_k; p->cn_beta = d->cn_beta; p->cl_beta = d->cl_beta;
 }
 
 static void ts_perturb_nominal(const TSModel *m, TSPerturb *d) {
@@ -309,6 +314,7 @@ static void ts_perturb_nominal(const TSModel *m, TSPerturb *d) {
     d->elevon = d->bat_r = 1.0;
     d->inertia[0] = d->inertia[1] = d->inertia[2] = 1.0;
     d->vfull = m->vfull;
+    d->side_k = 1.0;
 }
 
 static inline real ts_vbat(const TSPlant *p, const real pwm[2], const real rpm[2]) {
@@ -579,14 +585,24 @@ static void ts_accel_pre(const TSPlant *p, const real *x, TSLoads *L, real vel[3
 static void ts_accel_post(const TSPlant *p, const real *x, const real mt[2], real a[3], real wd[3], const TSLoads *L) {
     const TSModel *m = p->m;
     const real *om = x + 10, *rpm = x + 15;
-    real Mx[3] = {L->M[0], L->M[1], L->M[2]};
+    real Mx[3] = {L->M[0], L->M[1], L->M[2]}, Fb[3] = {L->F[0], L->F[1], L->F[2]};
     Mx[0] += -m->spin[0] * mt[0] - m->spin[1] * mt[1];
+    // the episode's sideslip model errors (nominal: none): the sideways drag scaled, yaw and roll per sideslip
+    {
+        const real *vb = L->vb, sp2 = ts_dot(vb, vb);
+        Fb[1] -= (p->side_k - 1.0) * 0.5 * m->rho * fabs(vb[1]) * vb[1] * m->body_side_cda;
+        if (sp2 > 1.0) {
+            const real sp = sqrt(sp2), q = 0.5 * m->rho * sp2, beta = asin(ts_clip(vb[1] / sp, -1, 1));
+            Mx[0] += p->cl_beta * q * beta;
+            Mx[2] += p->cn_beta * q * beta;
+        }
+    }
     real Lh = p->Jp * (m->spin[0] * rpm[0] + m->spin[1] * rpm[1]) * 2 * TS_PI / 60.0;
     real hv[3] = {Lh, 0, 0}, c[3];
     ts_cross(om, hv, c);
     for (int i = 0; i < 3; i++) Mx[i] -= c[i];
     for (int i = 0; i < 3; i++)
-        a[i] = (L->R[i][0] * L->F[0] + L->R[i][1] * L->F[1] + L->R[i][2] * L->F[2] + p->f_ext[i]) / p->mass;
+        a[i] = (L->R[i][0] * Fb[0] + L->R[i][1] * Fb[1] + L->R[i][2] * Fb[2] + p->f_ext[i]) / p->mass;
     a[1] -= TS_G;
     real Iom[3], gy[3];
     for (int i = 0; i < 3; i++) Iom[i] = p->I[i][0] * om[0] + p->I[i][1] * om[1] + p->I[i][2] * om[2];

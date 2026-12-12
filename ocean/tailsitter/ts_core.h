@@ -212,6 +212,14 @@ static void ts_sample(Tailsitter *env) {
         d->f_ext[i] = f * ts_unif(env, -0.03, 0.03);
         d->m_ext[i] = f * ts_unif(env, -0.0008, 0.0008);
     }
+#ifdef TS_DR_SIDESLIP
+    // sideslip model errors, where the plant is least certain (applied in ts_accel_post): the sideways drag's
+    // bluff-body Cd ~0.53-1.2 (x the nominal 0.8), a yaw stiffness of +-2x the lattice's typical 1.2e-5 m^3
+    // (stable, neutral or divergent), the roll from sideslip 0.5-2x its typical 1.5e-4 m^3
+    d->side_k = ts_logu(env, 1.5, f);
+    d->cn_beta = f * ts_unif(env, -2.4e-5, 2.4e-5);
+    d->cl_beta = (ts_logu(env, 2.0, f) - 1.0) * 1.5e-4;
+#endif
     ts_sample_wind(env, f);
     if (env->wind_model == 1) {
         // stationary start: unit-variance lags (y2's variance is a T / (T + T) = 1/2 of y1's)
