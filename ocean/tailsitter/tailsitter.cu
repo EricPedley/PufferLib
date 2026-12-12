@@ -211,6 +211,7 @@ __global__ void ts_kstep_warp(Env* envs, obs_t* observations, const float* actio
 
 #ifdef TS_GATE
 struct GateBufs {
+    WPSet *cws;         // TS_GATE_PROC: each env's own course, drawn at its reset
     WPSet *ws;          // gate sets by course (device)
     int *gate;          // each env's next gate
     float *prev;        // each env's last action (the observation's)
@@ -219,6 +220,7 @@ struct GateBufs {
 };
 #define GATE_EP 5
 #define GATE_GOOD_M 2.0f
+#define GATE_BONUS_M 2.0f   // the gate bonus falls linearly to 0 at this miss (was 4 m)
 #define GATE_OFF_M 30.0f    // off the course: farther than this from the current leg ends the episode as a crash
                             // (the tracking env's reference cutoff is off: a policy faster than the planner
                             // outran the re-phased reference and was ended for it)
@@ -236,8 +238,136 @@ static GateBufs g_gb;
 
 __device__ static inline const real *gview(const Env *e) { return e->ins ? e->xe : e->x; }
 
+#ifdef TS_GATE_PROC
+__device__ static inline const WPSet *gset(const Env *e, GateBufs b, int i) { return &b.cws[i]; }
+#else
+__device__ static inline const WPSet *gset(const Env *e, GateBufs b, int i) { return &b.ws[e->course]; }
+#endif
+
+#ifdef TS_GATE_PROC
+// Procedural courses (no planner, no reference): drawn on the device at each reset, all plain
+// loops [c0, c1, .., c(K-1), c0] (the gate list wraps onto gate 1, so the policy laps on).
+//   ellipse (half): 6-10 points on a jittered, rotated ellipse, semi-axes 15-35 x 6-15 m, +-2 m height
+//   polygon (half): 3-6 corners, legs ~25-60 m, sharp turns, climbs of up to 4 m a leg (0-9 m)
+// Starts: GATE_P_HOVER of episodes hover near c0 (nose up, any heading, still); the rest at a random
+// gate with the velocity toward the next gate (0-GATE_V_MAX m/s) and the nose along it, belly down,
+// wings level, no rates -- no trim, the actuators at the hover trim.
+#define GATE_P_HOVER 0.2f
+#define GATE_V_MAX 12.0f
+__device__ static void proc_course(Env *e, WPSet *w) {
+    real P[12][3];
+    int K;
+    const real sgn = ts_unif(e, 0.0f, 1.0f) < 0.5f ? 1.0f : -1.0f;
+    const real th0 = ts_unif(e, 0.0f, 2.0f * TS_PI);
+    if (ts_unif(e, 0.0f, 1.0f) < 0.5f) {
+        K = 3 + (int)(ts_rand(e) % 4u);
+        const real leg = ts_unif(e, 25.0f, 60.0f), R = leg / (2.0f * sinf(TS_PI / K));
+        real y = 0.0f;
+        for (int i = 0; i < K; i++) {
+            const real th = th0 + sgn * (i * 2.0f * TS_PI / K + ts_unif(e, -0.25f, 0.25f) * 2.0f * TS_PI / K);
+            const real r = R * (1.0f + ts_unif(e, -0.2f, 0.2f));
+            if (i > 0) y = ts_clip(y + ts_unif(e, -4.0f, 4.0f), 0.0f, 9.0f);
+            P[i][0] = r * cosf(th); P[i][1] = y; P[i][2] = r * sinf(th);
+        }
+    } else {
+        K = 6 + (int)(ts_rand(e) % 5u);
+        const real a = ts_unif(e, 15.0f, 35.0f), bb = ts_unif(e, 6.0f, 15.0f), rot = ts_unif(e, 0.0f, 2.0f * TS_PI);
+        const real c = cosf(rot), sr = sinf(rot);
+        for (int i = 0; i < K; i++) {
+            const real th = th0 + sgn * (i * 2.0f * TS_PI / K + ts_unif(e, -0.2f, 0.2f) * 2.0f * TS_PI / K);
+            const real r = 1.0f + ts_unif(e, -0.15f, 0.15f);
+            const real px = a * r * cosf(th), pz = bb * r * sinf(th);
+            P[i][0] = px * c + pz * sr; P[i][1] = ts_unif(e, -2.0f, 2.0f); P[i][2] = -px * sr + pz * c;
+        }
+    }
+    const real ox = P[0][0], oz = P[0][2];
+    w->n = K + 1;
+    for (int i = 0; i <= K; i++) {
+        const int k = i < K ? i : 0;
+        w->p[i][0] = P[k][0] - ox; w->p[i][1] = P[k][1]; w->p[i][2] = P[k][2] - oz;
+        w->t[i] = 0.0f; w->v[i] = 0.0f;
+    }
+    const int n = w->n;
+    for (int i = 0; i < n; i++) {                     // wp_load_prefix's normals
+        const int ip = i == 0 ? n - 2 : i - 1, in = i == n - 1 ? 1 : i + 1;
+        real v[3];
+        for (int q = 0; q < 3; q++) v[q] = w->p[in][q] - w->p[ip][q];
+        real nv = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (nv < 1e-6f) {
+            for (int q = 0; q < 3; q++) v[q] = w->p[i][q] - w->p[ip][q];
+            nv = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) + 1e-12f;
+        }
+        for (int q = 0; q < 3; q++) w->nrm[i][q] = v[q] / nv;
+    }
+}
+
+// the quaternion (w, x, y, z) of R (world <- body), ts_qrot's inverse
+__device__ static void proc_quat(const real R[3][3], real *q) {
+    const real tr = R[0][0] + R[1][1] + R[2][2];
+    if (tr > 0.0f) {
+        const real s = sqrtf(tr + 1.0f) * 2.0f;
+        q[0] = 0.25f * s; q[1] = (R[2][1] - R[1][2]) / s; q[2] = (R[0][2] - R[2][0]) / s; q[3] = (R[1][0] - R[0][1]) / s;
+    } else if (R[0][0] > R[1][1] && R[0][0] > R[2][2]) {
+        const real s = sqrtf(1.0f + R[0][0] - R[1][1] - R[2][2]) * 2.0f;
+        q[0] = (R[2][1] - R[1][2]) / s; q[1] = 0.25f * s; q[2] = (R[0][1] + R[1][0]) / s; q[3] = (R[0][2] + R[2][0]) / s;
+    } else if (R[1][1] > R[2][2]) {
+        const real s = sqrtf(1.0f + R[1][1] - R[0][0] - R[2][2]) * 2.0f;
+        q[0] = (R[0][2] - R[2][0]) / s; q[1] = (R[0][1] + R[1][0]) / s; q[2] = 0.25f * s; q[3] = (R[1][2] + R[2][1]) / s;
+    } else {
+        const real s = sqrtf(1.0f + R[2][2] - R[0][0] - R[1][1]) * 2.0f;
+        q[0] = (R[1][0] - R[0][1]) / s; q[1] = (R[0][2] + R[2][0]) / s; q[2] = (R[1][2] + R[2][1]) / s; q[3] = 0.25f * s;
+    }
+}
+
+// after ts_reset (its trim start): this env's course and start; returns the next gate
+__device__ static int proc_reset(Env *e, GateBufs b, int i) {
+    WPSet *w = &b.cws[i];
+    proc_course(e, w);
+    real *x = e->x;
+    real pos[3], nose[3], belly[3], v = 0.0f;
+    int next;
+    if (ts_unif(e, 0.0f, 1.0f) < GATE_P_HOVER) {
+        next = 1;
+        const real psi = ts_unif(e, 0.0f, 2.0f * TS_PI);
+        pos[0] = w->p[0][0] + ts_unif(e, -3.0f, 3.0f); pos[1] = w->p[0][1] + ts_unif(e, -1.0f, 1.0f);
+        pos[2] = w->p[0][2] + ts_unif(e, -3.0f, 3.0f);
+        nose[0] = 0.0f; nose[1] = 1.0f; nose[2] = 0.0f;
+        belly[0] = cosf(psi); belly[1] = 0.0f; belly[2] = sinf(psi);
+    } else {
+        const int g = (int)(ts_rand(e) % (uint32_t)(w->n - 1));
+        next = g + 1;
+        for (int q = 0; q < 3; q++) pos[q] = w->p[g][q] + ts_unif(e, -1.0f, 1.0f);
+        real d[3] = {w->p[next][0] - pos[0], w->p[next][1] - pos[1], w->p[next][2] - pos[2]};
+        const real dn = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) + 1e-6f;
+        for (int q = 0; q < 3; q++) nose[q] = d[q] / dn;
+        v = ts_unif(e, 0.0f, GATE_V_MAX);
+        // belly: down, square to the nose
+        const real dd = -nose[1];
+        real bz[3] = {0.0f - dd * nose[0], -1.0f - dd * nose[1], 0.0f - dd * nose[2]};
+        real bn = sqrtf(bz[0] * bz[0] + bz[1] * bz[1] + bz[2] * bz[2]);
+        if (bn < 1e-3f) { bz[0] = 1.0f; bz[1] = 0.0f; bz[2] = 0.0f; bn = 1.0f; }
+        for (int q = 0; q < 3; q++) belly[q] = bz[q] / bn;
+    }
+    // body: x nose, y right wing, z belly (plant.h); y = z x x
+    const real wing[3] = {belly[1] * nose[2] - belly[2] * nose[1], belly[2] * nose[0] - belly[0] * nose[2],
+                          belly[0] * nose[1] - belly[1] * nose[0]};
+    real R[3][3];
+    for (int q = 0; q < 3; q++) { R[q][0] = nose[q]; R[q][1] = wing[q]; R[q][2] = belly[q]; }
+    for (int q = 0; q < 3; q++) { x[q] = pos[q]; x[3 + q] = v * nose[q]; x[10 + q] = 0.0f; }
+    proc_quat(R, x + 6);
+    for (int k = 0; k < TS_DELAY_MAX; k++) { e->pwm_buf[k][0] = x[17]; e->pwm_buf[k][1] = x[18]; }
+    memcpy(e->xe, e->x, sizeof(e->xe));
+    if (e->ins) ts_ins_start(e);
+    return next;
+}
+#endif
+
 __device__ static void gate_start(Env *e, GateBufs b, int i) {
+#ifdef TS_GATE_PROC
+    b.gate[i] = proc_reset(e, b, i);
+#else
     b.gate[i] = wp_gate_at(&b.ws[e->course], (e->k0 + e->tick) * e->m->ctrl_dt, gview(e));
+#endif
     for (int k = 0; k < 4; k++) b.prev[4 * i + k] = 0.0f;
     for (int k = 0; k < GATE_EP; k++) b.ep[GATE_EP * i + k] = 0.0f;
 }
@@ -245,7 +375,7 @@ __device__ static void gate_start(Env *e, GateBufs b, int i) {
 __device__ static void gate_obs(const Env *e, GateBufs b, int i, obs_t *o) {
     const real rt[2] = {e->m->trim_x[15], e->m->trim_x[16]};
     const real wnd[3] = {e->est.wind[0], e->est.wind[1], e->est.wind[2]};
-    wp_obs_wind(&b.ws[e->course], b.gate[i], gview(e), rt, b.prev + 4 * i, wnd, o);
+    wp_obs_wind(gset(e, b, i), b.gate[i], gview(e), rt, b.prev + 4 * i, wnd, o);
 }
 
 __global__ void ts_kgate_reset(Env *envs, obs_t *observations, float *rewards, float *terminals, int n, GateBufs b) {
@@ -292,7 +422,7 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
             for (int k = 0; k < 4; k++) { float d = s->acts[k] - e->prev_action[k]; s->da2 += d * d; s->a2 += s->acts[k] * s->acts[k]; }
             memcpy(e->xprev, e->x, sizeof(e->xprev));
             q->g = b.gate[i];
-            const real *gp = b.ws[e->course].p[q->g];
+            const real *gp = gset(e, b, i)->p[q->g];
             for (int c = 0; c < 3; c++) { q->pe0[c] = gview(e)[c]; q->pt0[c] = e->x[c]; }
             real dx = e->x[0] - gp[0], dy = e->x[1] - gp[1], dz = e->x[2] - gp[2];
             q->d0 = sqrtf(dx * dx + dy * dy + dz * dz);
@@ -321,7 +451,7 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
             __syncwarp();
         }
         if (lane == 0) {
-            const WPSet *w = &b.ws[e->course];
+            const WPSet *w = gset(e, b, i);
             const real *gp = w->p[q->g];
             real pt1[3] = {e->x[0], e->x[1], e->x[2]};
             real dx = pt1[0] - gp[0], dy = pt1[1] - gp[1], dz = pt1[2] - gp[2];
@@ -350,7 +480,7 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
                 real err = 0.0f, errt = 0.0f;
                 if (wp_crossed(w, q->g, q->pe0, gview(e), &err)) {       // the estimate's crossing advances
                     if (!wp_crossed(w, q->g, q->pt0, pt1, &errt)) errt = err;
-                    r += e->w_alive * fmaxf(0.0f, 1.0f - (float)errt / 4.0f);
+                    r += e->w_alive * fmaxf(0.0f, 1.0f - (float)errt / GATE_BONUS_M);
                     b.gate[i] = wp_advance(w, q->g, gview(e));
                     ep[1] += 1.0f;
                     ep[2] += (float)errt < GATE_GOOD_M ? 1.0f : 0.0f;
@@ -419,6 +549,10 @@ Env* puf_vec_create(int n, Dict* env_kwargs,
         assert(cudaMalloc(&g_gb.prev, sizeof(float) * 4 * n) == cudaSuccess);
         assert(cudaMalloc(&g_gb.tobs, sizeof(float) * TS_OBS * n) == cudaSuccess);
         assert(cudaMalloc(&g_gb.ep, sizeof(float) * GATE_EP * n) == cudaSuccess);
+#ifdef TS_GATE_PROC
+        assert(cudaMalloc(&g_gb.cws, sizeof(WPSet) * n) == cudaSuccess);
+        fprintf(stderr, "TS_GATE_PROC: procedural courses and starts, no reference\n");
+#endif
         fprintf(stderr, "TS_GATE: %d gate sets, observation %d, action held %d control steps\n", nw, OBS_SIZE, GATE_HOLD);
     }
 #endif
