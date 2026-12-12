@@ -22,8 +22,9 @@ typedef float obs_t;
 // Gate racing, no reference (-DTS_GATE -DTS_WIND_OBS): the waypoint student's observation
 // (ts_wp.h wp_obs_wind: the next 3 gates, the INS estimate, its wind) and action space (elevons
 // and PWM about the hover trim), each action held GATE_HOLD control steps (125 Hz); a drone-race
-// reward -- progress toward the next gate (w_pos per m), a bonus per gate by how central
-// (w_alive x max(0, 1 - miss / 4 m)), -crash_penalty on a crash, - w_rate |om|^2 - w_da |da|^2.
+// reward -- progress toward the next gate (w_pos per m), a gate term by how central the crossing
+// (w_alive x max(1 - miss / GATE_BONUS_M, -GATE_MISS_CAP): a bonus near the centre, a penalty
+// for a miss), -crash_penalty on a crash, - w_rate |om|^2 - w_da |da|^2.
 // The tracking env underneath (its starts, courses, wind, INS, ending a crash or 30 m+ off
 // the path) is unchanged; its reward and observation are replaced.
 #include "ts_wp_gpu.cuh"
@@ -220,7 +221,13 @@ struct GateBufs {
 };
 #define GATE_EP 5
 #define GATE_GOOD_M 2.0f
-#define GATE_BONUS_M 2.0f   // the gate bonus falls linearly to 0 at this miss (was 4 m)
+// The gate term, paid when the airframe crosses the gate's plane, linear in the miss d (the distance
+// from the gate's centre where it crosses): w_alive * max(1 - d / GATE_BONUS_M, -GATE_MISS_CAP) --
+// the full bonus at the centre, 0 at GATE_BONUS_M, a penalty growing with the miss beyond, capped
+// (a crossing far off, up to the 30 m off-course limit, would otherwise swamp every other term).
+// (Until 2026-12-12: a bonus only, max(0, 1 - d / 2 m); 4 m before 8de34392.)
+#define GATE_BONUS_M 2.0f
+#define GATE_MISS_CAP 3.0f
 #define GATE_OFF_M 30.0f    // off the course: farther than this from the current leg ends the episode as a crash
                             // (the tracking env's reference cutoff is off: a policy faster than the planner
                             // outran the re-phased reference and was ended for it)
@@ -480,7 +487,7 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
                 real err = 0.0f, errt = 0.0f;
                 if (wp_crossed(w, q->g, q->pe0, gview(e), &err)) {       // the estimate's crossing advances
                     if (!wp_crossed(w, q->g, q->pt0, pt1, &errt)) errt = err;
-                    r += e->w_alive * fmaxf(0.0f, 1.0f - (float)errt / GATE_BONUS_M);
+                    r += e->w_alive * fmaxf(1.0f - (float)errt / GATE_BONUS_M, -GATE_MISS_CAP);
                     b.gate[i] = wp_advance(w, q->g, gview(e));
                     ep[1] += 1.0f;
                     ep[2] += (float)errt < GATE_GOOD_M ? 1.0f : 0.0f;
