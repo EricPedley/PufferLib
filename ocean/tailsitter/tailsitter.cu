@@ -218,6 +218,7 @@ struct GateBufs {
     float *prev;        // each env's last action (the observation's)
     float *tobs;        // the tracking observation's scratch (ts_step_end writes it)
     float *ep;          // per env, this episode's: return, gates, gates within 2 m, summed miss, seconds
+    int *fin;           // per env: a hover-to-hover course's finish crossed (later crossings earn nothing)
 };
 #define GATE_EP 5
 #define GATE_GOOD_M 2.0f
@@ -252,14 +253,19 @@ __device__ static inline const WPSet *gset(const Env *e, GateBufs b, int i) { re
 #endif
 
 #ifdef TS_GATE_PROC
-// Procedural courses (no planner, no reference): drawn on the device at each reset, all plain
-// loops [c0, c1, .., c(K-1), c0] (the gate list wraps onto gate 1, so the policy laps on).
+// Procedural courses (no planner, no reference): drawn on the device at each reset.  The loop is
 //   ellipse (half): 6-10 points on a jittered, rotated ellipse, semi-axes 15-35 x 6-15 m, +-2 m height
 //   polygon (half): 3-6 corners, legs ~25-60 m, sharp turns, climbs of up to 4 m a leg (0-9 m)
+// and the course, as the firmware flies a mission:
+//   a plain loop (1 - GATE_P_H2H): [c0, c1, .., c(K-1), c0], the gate list wrapping onto gate 1 (laps on);
+//   hover to hover (GATE_P_H2H): [home, approach, c0 .. c(K-1), c0, approach, home] -- the home 4-6 m
+//   out from c0, the approach halfway -- holding its last gate (WPSet.hold): the lookahead repeats the
+//   finish, and once it is crossed later crossings earn nothing (no farming the gate term there).
 // Starts: GATE_P_HOVER of episodes hover near c0 (nose up, any heading, still); the rest at a random
 // gate with the velocity toward the next gate (0-GATE_V_MAX m/s) and the nose along it, belly down,
 // wings level, no rates -- no trim, the actuators at the hover trim.
 #define GATE_P_HOVER 0.2f
+#define GATE_P_H2H 0.3f
 #define GATE_V_MAX 12.0f
 __device__ static void proc_course(Env *e, WPSet *w) {
     real P[12][3];
@@ -288,11 +294,35 @@ __device__ static void proc_course(Env *e, WPSet *w) {
         }
     }
     const real ox = P[0][0], oz = P[0][2];
-    w->n = K + 1;
-    for (int i = 0; i <= K; i++) {
-        const int k = i < K ? i : 0;
-        w->p[i][0] = P[k][0] - ox; w->p[i][1] = P[k][1]; w->p[i][2] = P[k][2] - oz;
-        w->t[i] = 0.0f; w->v[i] = 0.0f;
+    if (ts_unif(e, 0.0f, 1.0f) < GATE_P_H2H) {
+        // hover to hover: home out from c0 (away from the loop's centroid), the approach halfway
+        real cx = 0.0f, cz = 0.0f;
+        for (int i = 0; i < K; i++) { cx += P[i][0] / K; cz += P[i][2] / K; }
+        real ux = P[0][0] - cx, uz = P[0][2] - cz, un = sqrtf(ux * ux + uz * uz) + 1e-6f;
+        const real dh = ts_unif(e, 4.0f, 6.0f);
+        const real H[3] = {P[0][0] + dh * ux / un, P[0][1], P[0][2] + dh * uz / un};
+        const real A[3] = {0.5f * (H[0] + P[0][0]), P[0][1], 0.5f * (H[2] + P[0][2])};
+        int n = 0;
+        real Q[16][3];
+        for (int q = 0; q < 3; q++) { Q[n][q] = H[q]; Q[n + 1][q] = A[q]; }
+        n += 2;
+        for (int i = 0; i <= K; i++, n++) for (int q = 0; q < 3; q++) Q[n][q] = P[i < K ? i : 0][q];
+        for (int q = 0; q < 3; q++) { Q[n][q] = A[q]; Q[n + 1][q] = H[q]; }
+        n += 2;
+        w->n = n;
+        w->hold = 1;
+        for (int i = 0; i < n; i++) {
+            w->p[i][0] = Q[i][0] - H[0]; w->p[i][1] = Q[i][1]; w->p[i][2] = Q[i][2] - H[2];
+            w->t[i] = 0.0f; w->v[i] = 0.0f;
+        }
+    } else {
+        w->n = K + 1;
+        w->hold = 0;
+        for (int i = 0; i <= K; i++) {
+            const int k = i < K ? i : 0;
+            w->p[i][0] = P[k][0] - ox; w->p[i][1] = P[k][1]; w->p[i][2] = P[k][2] - oz;
+            w->t[i] = 0.0f; w->v[i] = 0.0f;
+        }
     }
     const int n = w->n;
     for (int i = 0; i < n; i++) {                     // wp_load_prefix's normals
@@ -377,6 +407,7 @@ __device__ static void gate_start(Env *e, GateBufs b, int i) {
 #endif
     for (int k = 0; k < 4; k++) b.prev[4 * i + k] = 0.0f;
     for (int k = 0; k < GATE_EP; k++) b.ep[GATE_EP * i + k] = 0.0f;
+    b.fin[i] = 0;
 }
 
 __device__ static void gate_obs(const Env *e, GateBufs b, int i, obs_t *o) {
@@ -485,7 +516,11 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
                 l->crashes += 1.0f;
             } else if (!term) {
                 real err = 0.0f, errt = 0.0f;
-                if (wp_crossed(w, q->g, q->pe0, gview(e), &err)) {       // the estimate's crossing advances
+                const int held = w->hold && q->g == w->n - 1 && b.fin[i];
+                if (held) {
+                    // the finish already crossed: it stays the gate, crossing it again earns nothing
+                } else if (wp_crossed(w, q->g, q->pe0, gview(e), &err)) {       // the estimate's crossing advances
+                    if (w->hold && q->g == w->n - 1) b.fin[i] = 1;
                     if (!wp_crossed(w, q->g, q->pt0, pt1, &errt)) errt = err;
                     r += e->w_alive * fmaxf(1.0f - (float)errt / GATE_BONUS_M, -GATE_MISS_CAP);
                     b.gate[i] = wp_advance(w, q->g, gview(e));
@@ -556,6 +591,7 @@ Env* puf_vec_create(int n, Dict* env_kwargs,
         assert(cudaMalloc(&g_gb.prev, sizeof(float) * 4 * n) == cudaSuccess);
         assert(cudaMalloc(&g_gb.tobs, sizeof(float) * TS_OBS * n) == cudaSuccess);
         assert(cudaMalloc(&g_gb.ep, sizeof(float) * GATE_EP * n) == cudaSuccess);
+        assert(cudaMalloc(&g_gb.fin, sizeof(int) * n) == cudaSuccess);
 #ifdef TS_GATE_PROC
         assert(cudaMalloc(&g_gb.cws, sizeof(WPSet) * n) == cudaSuccess);
         fprintf(stderr, "TS_GATE_PROC: procedural courses and starts, no reference\n");

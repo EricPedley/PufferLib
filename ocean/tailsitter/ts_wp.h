@@ -24,6 +24,8 @@
 typedef struct {
     int n;                  // waypoints (the last on the first: the start/finish)
     real p[WP_MAX][3], nrm[WP_MAX][3], t[WP_MAX], v[WP_MAX];
+    int hold;               // 1: a hover-to-hover course -- past its last gate (the finish) the next gates are the
+                            // finish again and the gate stays there (WP_HOLD_END does it for every course); 0: a loop
 } WPSet;
 
 // the gates of tailsitter.dat (prefix "") or of a courses file's course i (prefix "c<i>_")
@@ -98,7 +100,7 @@ static inline int wp_next(const WPSet *w, int g) {
 #ifdef WP_HOLD_END
     return g + 1 < w->n ? g + 1 : g;
 #else
-    return g + 1 < w->n ? g + 1 : 1;
+    return g + 1 < w->n ? g + 1 : (w->hold ? g : 1);
 #endif
 }
 
