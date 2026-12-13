@@ -233,8 +233,14 @@ struct GateBufs {
 // max(0, 1 - distance / GATE_HOLD_M) for staying on it -- the progress term alone pays an orbit at a
 // fixed radius as much as a hover (nothing), and gate_proc_v3 orbited ~8 m out at ~6 m/s.  The rate
 // is about the gate bonus a racing policy earns per second (~0.4 gates/s), so settling pays as racing.
+#ifndef GATE_HOLD_RATE
 #define GATE_HOLD_RATE 0.5f
+#endif
 #define GATE_HOLD_M 3.0f
+// and, with it, x GATE_HOLD_V per second x the speed (m/s) off it (0: none): settle, not drift through
+#ifndef GATE_HOLD_V
+#define GATE_HOLD_V 0.0f
+#endif
 #define GATE_OFF_M 30.0f    // off the course: farther than this from the current leg ends the episode as a crash
                             // (the tracking env's reference cutoff is off: a policy faster than the planner
                             // outran the re-phased reference and was ended for it)
@@ -270,8 +276,19 @@ __device__ static inline const WPSet *gset(const Env *e, GateBufs b, int i) { re
 // Starts: GATE_P_HOVER of episodes hover near c0 (nose up, any heading, still); the rest at a random
 // gate with the velocity toward the next gate (0-GATE_V_MAX m/s) and the nose along it, belly down,
 // wings level, no rates -- no trim, the actuators at the hover trim.
+// GATE_P_FIN of hover-to-hover episodes start finished: within 5 m (2 m in height) of the crossed
+// finish, 0-8 m/s horizontally, half nose up (any heading), half nose along the velocity -- station
+// keeping practice (the hold reward's), rare otherwise in 20 s episodes.  GATE_HOME_MIN/MAX: the
+// home's distance out from the loop's first gate (4-6 m until 2026-12-12: too short to brake in).
 #define GATE_P_HOVER 0.2f
 #define GATE_P_H2H 0.3f
+#ifndef GATE_P_FIN
+#define GATE_P_FIN 0.0f
+#endif
+#ifndef GATE_HOME_MIN
+#define GATE_HOME_MIN 4.0f
+#define GATE_HOME_MAX 6.0f
+#endif
 #define GATE_V_MAX 12.0f
 __device__ static void proc_course(Env *e, WPSet *w) {
     real P[12][3];
@@ -305,7 +322,7 @@ __device__ static void proc_course(Env *e, WPSet *w) {
         real cx = 0.0f, cz = 0.0f;
         for (int i = 0; i < K; i++) { cx += P[i][0] / K; cz += P[i][2] / K; }
         real ux = P[0][0] - cx, uz = P[0][2] - cz, un = sqrtf(ux * ux + uz * uz) + 1e-6f;
-        const real dh = ts_unif(e, 4.0f, 6.0f);
+        const real dh = ts_unif(e, GATE_HOME_MIN, GATE_HOME_MAX);
         const real H[3] = {P[0][0] + dh * ux / un, P[0][1], P[0][2] + dh * uz / un};
         const real A[3] = {0.5f * (H[0] + P[0][0]), P[0][1], 0.5f * (H[2] + P[0][2])};
         int n = 0;
@@ -369,7 +386,22 @@ __device__ static int proc_reset(Env *e, GateBufs b, int i) {
     real *x = e->x;
     real pos[3], nose[3], belly[3], v = 0.0f;
     int next;
-    if (ts_unif(e, 0.0f, 1.0f) < GATE_P_HOVER) {
+    if (w->hold && ts_unif(e, 0.0f, 1.0f) < GATE_P_FIN) {
+        next = w->n - 1;
+        b.fin[i] = 1;
+        const real *F = w->p[next];
+        pos[0] = F[0] + ts_unif(e, -5.0f, 5.0f); pos[1] = F[1] + ts_unif(e, -2.0f, 2.0f); pos[2] = F[2] + ts_unif(e, -5.0f, 5.0f);
+        const real psi = ts_unif(e, 0.0f, 2.0f * TS_PI);
+        v = ts_unif(e, 0.0f, 8.0f);
+        if (ts_unif(e, 0.0f, 1.0f) < 0.5f) {         // nose up, belly any heading; the velocity along it
+            nose[0] = 0.0f; nose[1] = 1.0f; nose[2] = 0.0f;
+            belly[0] = cosf(psi); belly[1] = 0.0f; belly[2] = sinf(psi);
+            v = 0.0f;
+        } else {                                      // wing-borne, level, toward psi
+            nose[0] = cosf(psi); nose[1] = 0.0f; nose[2] = sinf(psi);
+            belly[0] = 0.0f; belly[1] = -1.0f; belly[2] = 0.0f;
+        }
+    } else if (ts_unif(e, 0.0f, 1.0f) < GATE_P_HOVER) {
         next = 1;
         const real psi = ts_unif(e, 0.0f, 2.0f * TS_PI);
         pos[0] = w->p[0][0] + ts_unif(e, -3.0f, 3.0f); pos[1] = w->p[0][1] + ts_unif(e, -1.0f, 1.0f);
@@ -406,6 +438,7 @@ __device__ static int proc_reset(Env *e, GateBufs b, int i) {
 #endif
 
 __device__ static void gate_start(Env *e, GateBufs b, int i) {
+    b.fin[i] = 0;                   // (proc_reset sets it for a start past the finish)
 #ifdef TS_GATE_PROC
     b.gate[i] = proc_reset(e, b, i);
 #else
@@ -413,7 +446,6 @@ __device__ static void gate_start(Env *e, GateBufs b, int i) {
 #endif
     for (int k = 0; k < 4; k++) b.prev[4 * i + k] = 0.0f;
     for (int k = 0; k < GATE_EP; k++) b.ep[GATE_EP * i + k] = 0.0f;
-    b.fin[i] = 0;
 }
 
 __device__ static void gate_obs(const Env *e, GateBufs b, int i, obs_t *o) {
@@ -527,6 +559,10 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
                     // the finish already crossed: it stays the gate, crossing it again earns nothing;
                     // staying near it does
                     r += e->w_alive * GATE_HOLD_RATE * e->m->ctrl_dt * fmaxf(0.0f, 1.0f - (float)d1 / GATE_HOLD_M);
+                    if (GATE_HOLD_V > 0.0f) {
+                        const float sp = sqrtf((float)(e->x[3] * e->x[3] + e->x[4] * e->x[4] + e->x[5] * e->x[5]));
+                        r -= e->w_alive * GATE_HOLD_V * e->m->ctrl_dt * sp;
+                    }
                 } else if (wp_crossed(w, q->g, q->pe0, gview(e), &err)) {       // the estimate's crossing advances
                     if (w->hold && q->g == w->n - 1) b.fin[i] = 1;
                     if (!wp_crossed(w, q->g, q->pt0, pt1, &errt)) errt = err;
