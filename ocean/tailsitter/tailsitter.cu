@@ -310,6 +310,11 @@ __device__ static inline const WPSet *gset(const Env *e, GateBufs b, int i) { re
 #define GATE_HOLD_GROUND_MIN 0.0f
 #define GATE_HOLD_GROUND_MAX 0.0f
 #endif
+// GATE_HOME_RAND: the home in any horizontal direction from c0 (not only out from the loop): the
+// final legs then include slow turnarounds into the finish, where the SITL flights sank
+#ifndef GATE_HOME_RAND
+#define GATE_HOME_RAND 0
+#endif
 #ifndef GATE_HOME_MIN
 #define GATE_HOME_MIN 4.0f
 #define GATE_HOME_MAX 6.0f
@@ -347,6 +352,10 @@ __device__ static void proc_course(Env *e, WPSet *w) {
         real cx = 0.0f, cz = 0.0f;
         for (int i = 0; i < K; i++) { cx += P[i][0] / K; cz += P[i][2] / K; }
         real ux = P[0][0] - cx, uz = P[0][2] - cz, un = sqrtf(ux * ux + uz * uz) + 1e-6f;
+        if (GATE_HOME_RAND) {
+            const real a = ts_unif(e, 0.0f, 2.0f * TS_PI);
+            ux = cosf(a); uz = sinf(a); un = 1.0f;
+        }
         const real dh = ts_unif(e, GATE_HOME_MIN, GATE_HOME_MAX);
         const real H[3] = {P[0][0] + dh * ux / un, P[0][1], P[0][2] + dh * uz / un};
         const real A[3] = {0.5f * (H[0] + P[0][0]), P[0][1], 0.5f * (H[2] + P[0][2])};
