@@ -18,7 +18,14 @@
 #define WP_GATE_OBS 7
 #endif
 #define WP_OBS (WP_GATE_OBS * WP_K + 21)
-#define WP_OBS_WIND (WP_OBS + 3)   // ... and the INS's wind estimate (body, /5 m/s)
+// ... and the INS's wind estimate (body, /5 m/s); WP_FINE: then the next gate's offset again, fine,
+// tanh(body offset / 2 m) (the PufferLib drone's two-scale target: /10 m resolves a hover badly)
+#ifdef WP_FINE
+#define WP_FINE_N 3
+#else
+#define WP_FINE_N 0
+#endif
+#define WP_OBS_WIND (WP_OBS + 3 + WP_FINE_N)
 #define WP_MAX 64
 
 typedef struct {
@@ -188,4 +195,8 @@ static void wp_obs_wind(const WPSet *w, int g, const real *x, const real rpm_tri
     real R[3][3];
     ts_qrot(x + 6, R);
     for (int i = 0; i < 3; i++) o[WP_OBS + i] = (float)((R[0][i] * wind[0] + R[1][i] * wind[1] + R[2][i] * wind[2]) / 5.0);
+#ifdef WP_FINE
+    const real d[3] = {w->p[g][0] - x[0], w->p[g][1] - x[1], w->p[g][2] - x[2]};
+    for (int i = 0; i < 3; i++) o[WP_OBS + 3 + i] = (float)tanh((R[0][i] * d[0] + R[1][i] * d[1] + R[2][i] * d[2]) / 2.0);
+#endif
 }
