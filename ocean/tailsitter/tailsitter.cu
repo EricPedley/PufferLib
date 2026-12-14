@@ -28,7 +28,13 @@ typedef float obs_t;
 // The tracking env underneath (its starts, courses, wind, INS, ending a crash or 30 m+ off
 // the path) is unchanged; its reward and observation are replaced.
 #include "ts_wp_gpu.cuh"
+#ifdef TS_GATE_MODE
+// ... and the task, one-hot [race, hold] (PufferLib's multitask drone: its [hover, race]): hold once a
+// hover-to-hover course's finish is crossed (b.fin), race otherwise
+#define OBS_SIZE (WP_OBS_WIND + 2)
+#else
 #define OBS_SIZE WP_OBS_WIND
+#endif
 #define GATE_HOLD 2
 #define GATE_EL 45.0f
 #define GATE_PWM 0.64f
@@ -452,6 +458,10 @@ __device__ static void gate_obs(const Env *e, GateBufs b, int i, obs_t *o) {
     const real rt[2] = {e->m->trim_x[15], e->m->trim_x[16]};
     const real wnd[3] = {e->est.wind[0], e->est.wind[1], e->est.wind[2]};
     wp_obs_wind(gset(e, b, i), b.gate[i], gview(e), rt, b.prev + 4 * i, wnd, o);
+#ifdef TS_GATE_MODE
+    o[WP_OBS_WIND] = b.fin[i] ? 0.0f : 1.0f;
+    o[WP_OBS_WIND + 1] = b.fin[i] ? 1.0f : 0.0f;
+#endif
 }
 
 __global__ void ts_kgate_reset(Env *envs, obs_t *observations, float *rewards, float *terminals, int n, GateBufs b) {

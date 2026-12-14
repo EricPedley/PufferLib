@@ -64,6 +64,15 @@ static const TSModel *model_device(const TSModel *m) {
 
 __device__ static inline const real *view(const Env *e) { return e->ins ? e->xe : e->x; }
 
+// TS_GATE_MODE: the TS_GATE env's task one-hot [race, hold] after the student's observation; hold
+// once the course's last gate (the held finish) is crossed by the estimate, as the env's b.fin
+#ifdef TS_GATE_MODE
+#define S_MODE 2
+#else
+#define S_MODE 0
+#endif
+static __device__ int *g_fin;
+
 __device__ static void gate_init(Env *e, const WPSet *w, int *gate, float *sprev) {
     *gate = wp_gate_at(w, (e->k0 + e->tick) * e->m->ctrl_dt, view(e));
     for (int k = 0; k < TS_ATN; k++) sprev[k] = 0.0f;
@@ -80,6 +89,7 @@ __global__ void k_reset(Env *E, const WPSet *WS, float *obs, float *rew, float *
     e->actions = NULL;
     ts_reset(e);
     gate_init(e, &WS[e->course], &gate[i], sprev[i]);
+    if (S_MODE) g_fin[i] = 0;
 }
 
 __global__ void k_obs(const Env *E, const WPSet *WS, const int *gate, const float (*sprev)[TS_ATN],
@@ -88,9 +98,13 @@ __global__ void k_obs(const Env *E, const WPSet *WS, const int *gate, const floa
     if (i >= n) return;
     const Env *e = &E[i];
     const real rt[2] = {e->m->trim_x[15], e->m->trim_x[16]};
-    if (sdim == WP_OBS_WIND) {
+    if (sdim - S_MODE == WP_OBS_WIND) {
         const real wnd[3] = {e->est.wind[0], e->est.wind[1], e->est.wind[2]};
         wp_obs_wind(&WS[e->course], gate[i], view(e), rt, sprev[i], wnd, sobs + (size_t)i * sdim);
+        if (S_MODE) {
+            sobs[(size_t)i * sdim + WP_OBS_WIND] = g_fin[i] ? 0.0f : 1.0f;
+            sobs[(size_t)i * sdim + WP_OBS_WIND + 1] = g_fin[i] ? 1.0f : 0.0f;
+        }
     } else {
         wp_obs(&WS[e->course], gate[i], view(e), rt, sprev[i], sobs + (size_t)i * sdim);
     }
@@ -185,10 +199,22 @@ __global__ void k_step(Env *E, const WPSet *WS, const float *as, const float *at
     real err = 0.0f;
     o[2] = (float)wp_crossed(w, g, s->pt0, pt1, &err);
     o[3] = (float)err;
-    if (e->terminals[0] > 0) { gate_init(e, &WS[e->course], &gate[i], sprev[i]); return; }
+    if (e->terminals[0] > 0) {
+        gate_init(e, &WS[e->course], &gate[i], sprev[i]);
+        if (S_MODE) g_fin[i] = 0;
+        return;
+    }
     for (int k = 0; k < 4; k++) sprev[i][k] = s->a_s[k];
     real e1 = 0.0f;
-    if (wp_crossed(w, g, s->pe0, view(e), &e1)) gate[i] = wp_advance(w, g, view(e));
+    if (wp_crossed(w, g, s->pe0, view(e), &e1)) {
+#ifdef WP_HOLD_END
+        const int holds = 1;
+#else
+        const int holds = w->hold;     // a loop's last gate wraps onto gate 1: no finish
+#endif
+        if (S_MODE && holds && g == w->n - 1) g_fin[i] = 1;
+        gate[i] = wp_advance(w, g, view(e));
+    }
 }
 
 __global__ void k_state(const Env *E, const int *gate, float *st, int n) {
@@ -229,7 +255,7 @@ int dl_init(int n, const char *path, const double *c) {
         ts_init(e);
     }
     S_EL = (float)c[24]; S_PWM = (float)c[25];
-    S_OBS = E[0].wind_est ? WP_OBS_WIND : WP_OBS;
+    S_OBS = (E[0].wind_est ? WP_OBS_WIND : WP_OBS) + S_MODE;
     // the gate sets: course 0 the lap, then the courses file's (wp_load_all), contiguous on the device
     int nw = 0;
     WPSet **ws = wp_load_all(path, getenv("TAILSITTER_COURSES"), &nw);
@@ -245,7 +271,12 @@ int dl_init(int n, const char *path, const double *c) {
     CK(cudaMalloc(&d_obs, sizeof(float) * n * TS_OBS));
     CK(cudaMalloc(&d_rew, sizeof(float) * n));
     CK(cudaMalloc(&d_term, sizeof(float) * n));
-    CK(cudaMalloc(&d_sobs, sizeof(float) * n * WP_OBS_WIND));
+    CK(cudaMalloc(&d_sobs, sizeof(float) * n * (WP_OBS_WIND + S_MODE)));
+    if (S_MODE) {
+        int *fin;
+        CK(cudaMalloc(&fin, sizeof(int) * n));
+        CK(cudaMemcpyToSymbol(g_fin, &fin, sizeof(fin)));
+    }
     CK(cudaMalloc(&d_as, sizeof(float) * n * 4));
     CK(cudaMalloc(&d_at, sizeof(float) * n * 4));
     CK(cudaMalloc(&d_tgt, sizeof(float) * n * 4));
