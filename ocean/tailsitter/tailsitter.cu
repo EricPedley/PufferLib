@@ -253,6 +253,10 @@ struct GateBufs {
 #ifndef GATE_HOLD_SHARP
 #define GATE_HOLD_SHARP 0.0f
 #endif
+// ... + GATE_HOLD_OM x |body rate| (rad/s) in its denominator: a steady hover, as the drone's score
+#ifndef GATE_HOLD_OM
+#define GATE_HOLD_OM 0.0f
+#endif
 #define GATE_OFF_M 30.0f    // off the course: farther than this from the current leg ends the episode as a crash
                             // (the tracking env's reference cutoff is off: a policy faster than the planner
                             // outran the re-phased reference and was ended for it)
@@ -587,7 +591,8 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
                     // staying near it does
                     if (GATE_HOLD_SHARP > 0.0f) {
                         const float sp = sqrtf((float)(e->x[3] * e->x[3] + e->x[4] * e->x[4] + e->x[5] * e->x[5]));
-                        r += e->w_alive * GATE_HOLD_RATE * e->m->ctrl_dt / (1.0f + (float)d1 / GATE_HOLD_SHARP + 0.5f * sp);
+                        r += e->w_alive * GATE_HOLD_RATE * e->m->ctrl_dt
+                           / (1.0f + (float)d1 / GATE_HOLD_SHARP + 0.5f * sp + GATE_HOLD_OM * sqrtf((float)om2));
                     } else
                         r += e->w_alive * GATE_HOLD_RATE * e->m->ctrl_dt * fmaxf(0.0f, 1.0f - (float)d1 / GATE_HOLD_M);
                     if (GATE_HOLD_V > 0.0f) {
