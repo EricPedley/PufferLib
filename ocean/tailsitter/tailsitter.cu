@@ -247,6 +247,12 @@ struct GateBufs {
 #ifndef GATE_HOLD_V
 #define GATE_HOLD_V 0.0f
 #endif
+// GATE_HOLD_SHARP (m, > 0): the hold term as the drone env's hover score instead,
+// w_alive x GATE_HOLD_RATE per second / (1 + d / GATE_HOLD_SHARP + 0.5 x speed) -- dense to any distance,
+// sharp at the finish, slow and close in one term
+#ifndef GATE_HOLD_SHARP
+#define GATE_HOLD_SHARP 0.0f
+#endif
 #define GATE_OFF_M 30.0f    // off the course: farther than this from the current leg ends the episode as a crash
                             // (the tracking env's reference cutoff is off: a policy faster than the planner
                             // outran the re-phased reference and was ended for it)
@@ -287,7 +293,9 @@ __device__ static inline const WPSet *gset(const Env *e, GateBufs b, int i) { re
 // keeping practice (the hold reward's), rare otherwise in 20 s episodes.  GATE_HOME_MIN/MAX: the
 // home's distance out from the loop's first gate (4-6 m until 2026-12-12: too short to brake in).
 #define GATE_P_HOVER 0.2f
+#ifndef GATE_P_H2H
 #define GATE_P_H2H 0.3f
+#endif
 #ifndef GATE_P_FIN
 #define GATE_P_FIN 0.0f
 #endif
@@ -577,7 +585,11 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
                 if (held) {
                     // the finish already crossed: it stays the gate, crossing it again earns nothing;
                     // staying near it does
-                    r += e->w_alive * GATE_HOLD_RATE * e->m->ctrl_dt * fmaxf(0.0f, 1.0f - (float)d1 / GATE_HOLD_M);
+                    if (GATE_HOLD_SHARP > 0.0f) {
+                        const float sp = sqrtf((float)(e->x[3] * e->x[3] + e->x[4] * e->x[4] + e->x[5] * e->x[5]));
+                        r += e->w_alive * GATE_HOLD_RATE * e->m->ctrl_dt / (1.0f + (float)d1 / GATE_HOLD_SHARP + 0.5f * sp);
+                    } else
+                        r += e->w_alive * GATE_HOLD_RATE * e->m->ctrl_dt * fmaxf(0.0f, 1.0f - (float)d1 / GATE_HOLD_M);
                     if (GATE_HOLD_V > 0.0f) {
                         const float sp = sqrtf((float)(e->x[3] * e->x[3] + e->x[4] * e->x[4] + e->x[5] * e->x[5]));
                         r -= e->w_alive * GATE_HOLD_V * e->m->ctrl_dt * sp;
