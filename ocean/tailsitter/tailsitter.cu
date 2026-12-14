@@ -291,6 +291,13 @@ __device__ static inline const WPSet *gset(const Env *e, GateBufs b, int i) { re
 #ifndef GATE_P_FIN
 #define GATE_P_FIN 0.0f
 #endif
+// GATE_HOLD_GROUND_MIN/MAX (> 0): a hover-to-hover course's ground drawn this far below its home,
+// in place of the env's ground..ground_max (6-50 m) -- with 50 m to spare a slow sink in the hold is
+// free, and the policies held by sinking wing-borne loiters (into a 10 m ground in the evaluation)
+#ifndef GATE_HOLD_GROUND_MIN
+#define GATE_HOLD_GROUND_MIN 0.0f
+#define GATE_HOLD_GROUND_MAX 0.0f
+#endif
 #ifndef GATE_HOME_MIN
 #define GATE_HOME_MIN 4.0f
 #define GATE_HOME_MAX 6.0f
@@ -389,6 +396,8 @@ __device__ static void proc_quat(const real R[3][3], real *q) {
 __device__ static int proc_reset(Env *e, GateBufs b, int i) {
     WPSet *w = &b.cws[i];
     proc_course(e, w);
+    if (w->hold && GATE_HOLD_GROUND_MIN > 0.0f)
+        e->ground_ep = ts_unif(e, GATE_HOLD_GROUND_MIN, GATE_HOLD_GROUND_MAX) - w->p[w->n - 1][1];
     real *x = e->x;
     real pos[3], nose[3], belly[3], v = 0.0f;
     int next;
