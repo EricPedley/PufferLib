@@ -78,6 +78,10 @@ typedef struct {
     // sideslip model errors (ts_core.h TS_DR_SIDESLIP): the sideways drag area's scale, and extra yaw and
     // roll moments c q beta (m^3; beta the sideslip, q the dynamic pressure) -- 1, 0, 0 nominal
     real side_k, cn_beta, cl_beta;
+    // rate-dynamics errors as flown (ts_core.h TS_DR_FLIGHT; the 2026-12-25 log): the elevons' roll / pitch
+    // power scales, yaw per differential elevon (N m / deg / (m/s)^2), roll / pitch rate moments (N m s /
+    // (m/s)) and pitch stiffness (N m / rad / (m/s)^2) added to the lattice's -- 1, 1, 0, 0, 0, 0 nominal
+    real k_roll, k_pitch, n_da, l_p, m_q, m_al;
 } TSPerturb;
 
 // The model with an episode's parameters applied
@@ -86,6 +90,7 @@ typedef struct {
     real mass, I[3][3], Iinv[3][3], thrust_scale, servo_tau, servo_rate, kv, R, Jp, Rb, vfull, k_elev;
     real wind[3], f_ext[3], m_ext[3];
     real side_k, cn_beta, cl_beta;
+    real k_roll, k_pitch, n_da, l_p, m_q, m_al;
 } TSPlant;
 
 // --- file ------------------------------------------------------------------------------
@@ -306,6 +311,8 @@ static void ts_plant_init(TSPlant *p, const TSModel *m, const TSPerturb *d) {
     p->k_elev = d->elevon;
     for (int i = 0; i < 3; i++) { p->wind[i] = d->wind[i]; p->f_ext[i] = d->f_ext[i]; p->m_ext[i] = d->m_ext[i]; }
     p->side_k = d->side_k; p->cn_beta = d->cn_beta; p->cl_beta = d->cl_beta;
+    p->k_roll = d->k_roll; p->k_pitch = d->k_pitch; p->n_da = d->n_da;
+    p->l_p = d->l_p; p->m_q = d->m_q; p->m_al = d->m_al;
 }
 
 static void ts_perturb_nominal(const TSModel *m, TSPerturb *d) {
@@ -315,6 +322,7 @@ static void ts_perturb_nominal(const TSModel *m, TSPerturb *d) {
     d->inertia[0] = d->inertia[1] = d->inertia[2] = 1.0;
     d->vfull = m->vfull;
     d->side_k = 1.0;
+    d->k_roll = d->k_pitch = 1.0;
 }
 
 static inline real ts_vbat(const TSPlant *p, const real pwm[2], const real rpm[2]) {
@@ -582,6 +590,14 @@ static void ts_accel_pre(const TSPlant *p, const real *x, TSLoads *L, real vel[3
     el[0] = x[13] * p->k_elev; el[1] = x[14] * p->k_elev;
 }
 
+// an elevon's effective deflection (deg): the lattice's flap stall (30 deg) and saturation (45 deg)
+static inline real ts_el_eff(real deg) {
+    const real a = fabs(deg);
+    if (a <= 30.0) return deg;
+    const real e = 30.0 + 15.0 * (1.0 - exp(-(a - 30.0) / 15.0));
+    return deg < 0.0 ? -e : e;
+}
+
 static void ts_accel_post(const TSPlant *p, const real *x, const real mt[2], real a[3], real wd[3], const TSLoads *L) {
     const TSModel *m = p->m;
     const real *om = x + 10, *rpm = x + 15;
@@ -596,6 +612,21 @@ static void ts_accel_post(const TSPlant *p, const real *x, const real mt[2], rea
             Mx[0] += p->cl_beta * q * beta;
             Mx[2] += p->cn_beta * q * beta;
         }
+    }
+    // the rate dynamics' errors.  The elevons' moments (N m / deg) are the lattice's own, fitted over
+    // 0-16 m/s, alpha 0-12 deg, 0-0.9 N a side: a V^2 + b T + c V sqrt(T)
+    {
+        const real u = L->vb[0] > 0.0 ? L->vb[0] : 0.0, u2 = u * u;
+        real T = 0.5 * (L->T[0] + L->T[1]);
+        if (T < 0.0) T = 0.0;
+        const real us = u * sqrt(T), eL = ts_el_eff(x[13] * p->k_elev), eR = ts_el_eff(x[14] * p->k_elev);
+        const real dif = 0.5 * (eL - eR), sym = 0.5 * (eL + eR);
+        Mx[0] += (p->k_roll - 1.0) * (0.00000931298 * u2 + 0.000853514 * T + 0.0000748446 * us) * dif;
+        Mx[1] -= (p->k_pitch - 1.0) * (0.00000213201 * u2 + 0.000201688 * T + 0.00000690532 * us) * sym;
+        Mx[2] += p->n_da * u2 * dif;
+        Mx[0] += p->l_p * u * om[0];
+        Mx[1] += p->m_q * u * om[1];
+        Mx[1] += p->m_al * u2 * ts_clip(atan2(L->vb[2], u + 0.5), -0.35, 0.35);
     }
     real Lh = p->Jp * (m->spin[0] * rpm[0] + m->spin[1] * rpm[1]) * 2 * TS_PI / 60.0;
     real hv[3] = {Lh, 0, 0}, c[3];

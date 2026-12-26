@@ -52,6 +52,11 @@ typedef struct {
     ins_real gps_pw;                       // position white noise std (m)
     ins_real gps_vh, gps_vv;               // velocity white std horizontal / vertical (m/s)
     int gps_period, gps_delay;             // control steps
+    // the filter's gyro-bias prior (rad/s per axis; 0: 2 x gyro_bias, the sensor's draw). A gyro
+    // calibrated at arming is left ~0.1 deg/s off; the 2 x 0.57 deg/s prior lets the nose-axis bias
+    // estimate wander in a calm hover, and the heading with it (sim/rl/puffer/ins_exp heading2:
+    // 50-100 deg after 100 s; a 0.2 deg/s prior 12-14 deg, still better for a true bias up to 0.6)
+    ins_real gyro_bias_prior;
 } TSInsParam;
 
 // the defaults: a 250 Hz loop, an M10 at 10 Hz with ~100 ms latency, an IMU on
@@ -62,6 +67,7 @@ static inline void ts_ins_default(TSInsParam *p) {
     p->gps_ph = 0.8f; p->gps_pv = 1.5f; p->gps_tau = 60.0f; p->gps_pw = 0.2f;
     p->gps_vh = 0.08f; p->gps_vv = 0.15f;
     p->gps_period = 25; p->gps_delay = 25;
+    p->gyro_bias_prior = 0;
 }
 
 // --- small math ---------------------------------------------------------------------
@@ -140,6 +146,11 @@ static int ts_sens_step(TSSens *s, const ins_x *x0, const ins_x *x1, ins_real dt
     for (int i = 0; i < 3; i++) {
         acc[i] = R[0][i] * fw[0] + R[1][i] * fw[1] + R[2][i] * fw[2] + s->ba[i] + s->p.acc_noise * ins_normal(&s->rng);
         gyro[i] = (ins_real)(0.5 * (x0[10 + i] + x1[10 + i])) + s->bg[i] + s->p.gyro_noise * ins_normal(&s->rng);
+#ifdef TS_GYRO_MAX
+        // the gyro's full scale (rad/s; 2000 deg/s = 34.9): a tumble past it saturates the INS's rates
+        if (gyro[i] > (ins_real)TS_GYRO_MAX) gyro[i] = (ins_real)TS_GYRO_MAX;
+        if (gyro[i] < -(ins_real)TS_GYRO_MAX) gyro[i] = -(ins_real)TS_GYRO_MAX;
+#endif
     }
     // the GPS drift (Gauss-Markov) and the delay line of the true position / velocity
     const ins_real ag = expf((float)(-dt / s->p.gps_tau)), sg = sqrtf((float)(1 - ag * ag));
@@ -168,7 +179,24 @@ typedef struct {
     // coefficients . ts_ins_feat(body air velocity, thrust per side cT rpm^2, elevons)
     int use_feat;
     ins_real cx[INS_NF], cz[INS_NF];
+    int fuse_y;                            // (use_feat) the body-y specific force fused too: ts_ins_fy
 } TSAeroModel;
+
+// the body-y specific force (the side force: the span's airflow; sim/rl/puffer/ins_exp,
+// sparse_force_sym.py's 8-term selection on the JAX plant's Dryden laps, export_models.py; held-out
+// residual 0.03 m/s^2, fused with sigma TS_INS_Y_SIGMA, 10x: the real airframe fits worse).  Inputs
+// z = (u v w |vb| T dT ds dd p q r - mu) / sd, clipped to +-3 (the fit's range); T = TR + TL,
+// dT = TR - TL, ds = dL + dR, dd = dL - dR (d_lr order), p q r the body rate.  Replay (wind error,
+// horizontal, W20 <= 4 / 6 / 8): 0.81 / 1.40 / 1.84 m/s -> 0.58 / 0.84 / 1.23, mostly the span's
+#define TS_INS_Y_SIGMA 0.3f
+// fused only with this much airflow over the nose (body x, m/s; the fit's laps: 5.2 +- 2.6): in a
+// hover (in wind too: the air from below or the side) the model is off its data -- fused there it
+// made the full env's wind estimate worse (median 1.04 -> 1.35 m/s at < 2 m/s ground speed).  Gated
+// at 5 m/s (gate_SW21 on test40, W20 <= 8, horizontal wind error rms by ground speed < 2 / 2-6 / 6-12
+// / > 12 m/s): 1.98 / 2.49 / 2.99 / 2.35 -> 2.12 / 2.35 / 2.28 / 2.29 (3 m/s: 2.44 in the hover)
+#ifndef TS_INS_Y_VMIN
+#define TS_INS_Y_VMIN 5.0f
+#endif
 
 // fit_force.py's feat(), one sample
 static inline void ts_ins_feat(const ins_real vb[3], const ins_real T_rl[2], const ins_real d_lr[2], ins_real f[INS_NF]) {
@@ -178,6 +206,33 @@ static inline void ts_ins_feat(const ins_real vb[3], const ins_real T_rl[2], con
     f[0] = 1; f[1] = T; f[2] = T * u; f[3] = V * u; f[4] = V * w; f[5] = u * fabsf((float)u); f[6] = w * fabsf((float)w);
     f[7] = u * w; f[8] = v * v; f[9] = dTd; f[10] = V * u * ds; f[11] = V * w * ds; f[12] = ds; f[13] = T * w;
     f[14] = V * V * ds; f[15] = sqrtf(fabsf((float)T)) * u;
+}
+
+// the body-y specific force model above, one sample (om: the body rate)
+static inline ins_real ts_ins_fy(const ins_real vb[3], const ins_real T_rl[2], const ins_real d_lr[2], const ins_real om[3]) {
+    const float mu[11] = {5.172213114927561f, 0.9367291248371921f, 1.9711406829706868f, 7.495558353399894f,
+        0.5685996976322275f, -0.0005798783606771564f, 16.936381069770125f, 0.7031227644026901f, -0.0030646339713548193f,
+        0.057917980023367004f, -0.07584821296056952f};
+    const float sd[11] = {2.5633340811507983f, 4.921537985439088f, 1.1600850712360502f, 2.7329957257149506f,
+        0.3291648318282499f, 0.019814734126968825f, 14.956051139120474f, 13.975067391293534f, 0.5073749632774922f,
+        0.5604751202509082f, 0.4144365540692796f};
+    const signed char tt[8][3] = {{-1, -1, -1}, {1, -1, -1}, {1, 2, -1}, {7, -1, -1}, {1, 2, 3}, {1, 2, 2}, {1, 3, -1}, {8, -1, -1}};
+    const float c[8] = {-0.06663780378762182f, -0.34573058391437717f, -0.10704477563394263f, -0.03486167561427087f,
+        0.01971022066146372f, -0.025131339172138493f, -0.0397230752361277f, -0.015875917352183428f};
+    const ins_real u = vb[0], v = vb[1], w = vb[2];
+    const ins_real raw[11] = {u, v, w, sqrtf((float)(u * u + v * v + w * w)), T_rl[0] + T_rl[1], T_rl[0] - T_rl[1],
+                              d_lr[0] + d_lr[1], d_lr[0] - d_lr[1], om[0], om[1], om[2]};
+    ins_real z[11], out = 0;
+    for (int i = 0; i < 11; i++) {
+        const ins_real zi = (raw[i] - mu[i]) / sd[i];
+        z[i] = zi > 3 ? 3 : zi < -3 ? -3 : zi;
+    }
+    for (int k = 0; k < 8; k++) {
+        ins_real f = c[k];
+        for (int j = 0; j < 3; j++) if (tt[k][j] >= 0) f *= z[tt[k][j]];
+        out += f;
+    }
+    return out;
 }
 
 typedef struct {
@@ -196,11 +251,11 @@ typedef struct {
     // the predict's work space, here rather than on the stack: a flight controller's is 2 KB
     // (the Betaflight build reset in flight the first time the EKF ran with them local)
     ins_real scrT[INS_N][INS_N], scrU[INS_N][INS_N];
-    ins_real scrH[2][INS_N], scrDx[INS_N], scrPH[INS_N], scrK[INS_N];   // the force-model update's
+    ins_real scrH[3][INS_N], scrDx[INS_N], scrPH[INS_N], scrK[INS_N];   // the force-model update's (x, z, y)
     // a force-model / GPS update in parts (a flight controller spreads them over its loop):
     // the measurement, its noise and prediction between ts_ins_aero_begin / _jac / _update;
     // the GPS's correction between ts_ins_gps_part calls
-    ins_real aero_z[2], aero_r[2], aero_h0[2];
+    ins_real aero_z[3], aero_r[3], aero_h0[3], aero_u;   // (aero_u: the airflow over the nose, estimated)
     int aero_pending;
     ins_real pr_R[3][3], pr_f[3];          // the predict's attitude and specific force, for its covariance part
     ins_real scrGdx[INS_N];
@@ -213,7 +268,7 @@ static void ts_ins_init(TSIns *e, const TSInsParam *p, const ins_real pos[3], co
     e->p = *p;
     for (int i = 0; i < 3; i++) { e->pos[i] = pos[i]; e->vel[i] = vel[i]; }
     for (int i = 0; i < 4; i++) e->q[i] = q[i];
-    const ins_real d[5] = {sp, sv, sth, 2 * p->gyro_bias, 2 * p->acc_bias};
+    const ins_real d[5] = {sp, sv, sth, p->gyro_bias_prior > 0 ? p->gyro_bias_prior : 2 * p->gyro_bias, 2 * p->acc_bias};
     for (int b = 0; b < 5; b++)
         for (int i = 0; i < 3; i++) e->P[3 * b + i][3 * b + i] = d[b] * d[b];
     for (int k = 0; k < INS_HIST; k++)
@@ -333,10 +388,10 @@ static void ts_ins_inject(TSIns *e, const ins_real *dx) {
         for (int j = i + 1; j < INS_N; j++) e->P[i][j] = e->P[j][i] = 0.5f * (e->P[i][j] + e->P[j][i]);
 }
 
-// the force model's specific force (body x, z) at velocity v, attitude q, wind w, with the
-// accel bias ba: what the accelerometer should read
+// the force model's specific force (body x, z; y with fuse_y) at velocity v, attitude q, wind w,
+// with the accel bias ba: what the accelerometer should read
 TS_INS_HOT static void ts_ins_fpred(const TSIns *e, const ins_real v[3], const ins_real q[4], const ins_real w[3],
-                         const ins_real ba[3], const ins_real rpm[2], const ins_real d_lr[2], ins_real out[2]) {
+                         const ins_real ba[3], const ins_real rpm[2], const ins_real d_lr[2], ins_real out[3]) {
     const TSAeroModel *m = &e->am;
     ins_real R[3][3], va[3], vb[3];
     ins_qrot(q, R);
@@ -349,6 +404,7 @@ TS_INS_HOT static void ts_ins_fpred(const TSIns *e, const ins_real v[3], const i
         for (int i = 0; i < INS_NF; i++) { ox += m->cx[i] * f[i]; oz += m->cz[i] * f[i]; }
         out[0] = ox + ba[0];
         out[1] = oz + ba[2];
+        out[2] = m->fuse_y ? ts_ins_fy(vb, T_rl, d_lr, e->om) + ba[1] : ba[1];
         return;
     }
     const ins_real c = cosf((float)m->alpha0), s = sinf((float)m->alpha0);
@@ -360,6 +416,7 @@ TS_INS_HOT static void ts_ins_fpred(const TSIns *e, const ins_real v[3], const i
                       - m->c_dV * U * ux * (d_lr[0] + d_lr[1]);
     out[0] = (c * fx - s * fz) / m->mass + ba[0];
     out[1] = (s * fx + c * fz) / m->mass + ba[2];
+    out[2] = ba[1];
 }
 
 // fuse the force model: the accelerometer averaged since the last call against the
@@ -372,16 +429,23 @@ TS_INS_HOT static void ts_ins_aero_begin(TSIns *e, const ins_real rpm[2], const 
     if (e->n_acc == 0) return;
     e->aero_z[0] = e->acc_sum[0] / e->n_acc;
     e->aero_z[1] = e->acc_sum[2] / e->n_acc;
+    e->aero_z[2] = e->acc_sum[1] / e->n_acc;
     // the model's error per axis (fit_force.py's held-out residual: x 0.17, z 0.85 m/s^2, with margin)
     const ins_real sx = e->am.use_feat ? 0.3f : e->aero_sigma, sz = e->am.use_feat ? 1.0f : e->aero_sigma;
     const ins_real an = e->p.acc_noise * e->p.acc_noise / e->n_acc;
     e->aero_r[0] = sx * sx + an;
     e->aero_r[1] = sz * sz + an;
+    e->aero_r[2] = TS_INS_Y_SIGMA * TS_INS_Y_SIGMA + an;
     e->acc_sum[0] = e->acc_sum[1] = e->acc_sum[2] = 0.0f;
     e->n_acc = 0;
     if (!e->aero_on) return;
     memset(e->scrH, 0, sizeof(e->scrH));
     ts_ins_fpred(e, e->vel, e->q, e->wind, e->ba, rpm, d_lr, e->aero_h0);
+    {
+        ins_real R[3][3];
+        ins_qrot(e->q, R);
+        e->aero_u = R[0][0] * (e->vel[0] - e->wind[0]) + R[1][0] * (e->vel[1] - e->wind[1]) + R[2][0] * (e->vel[2] - e->wind[2]);
+    }
     e->aero_pending = 1;
 }
 
@@ -393,30 +457,32 @@ TS_INS_HOT static void ts_ins_aero_jac(TSIns *e, const ins_real rpm[2], const in
     const ins_real eps = 1e-2f;
     for (int k = k0; k < k1; k++) {
         ins_real v[3] = {e->vel[0], e->vel[1], e->vel[2]}, w[3] = {e->wind[0], e->wind[1], e->wind[2]}, q[4];
-        ins_real th[3] = {0, 0, 0}, h1[2];
+        ins_real th[3] = {0, 0, 0}, h1[3];
         v[k] += eps;
         ts_ins_fpred(e, v, e->q, e->wind, e->ba, rpm, d_lr, h1);
-        H[0][3 + k] = (h1[0] - h0[0]) / eps; H[1][3 + k] = (h1[1] - h0[1]) / eps;
+        H[0][3 + k] = (h1[0] - h0[0]) / eps; H[1][3 + k] = (h1[1] - h0[1]) / eps; H[2][3 + k] = (h1[2] - h0[2]) / eps;
         w[k] += eps;
         ts_ins_fpred(e, e->vel, e->q, w, e->ba, rpm, d_lr, h1);
-        H[0][15 + k] = (h1[0] - h0[0]) / eps; H[1][15 + k] = (h1[1] - h0[1]) / eps;
+        H[0][15 + k] = (h1[0] - h0[0]) / eps; H[1][15 + k] = (h1[1] - h0[1]) / eps; H[2][15 + k] = (h1[2] - h0[2]) / eps;
         memcpy(q, e->q, sizeof(q));
         th[k] = eps;
         ins_qrotvec(q, th);
         ts_ins_fpred(e, e->vel, q, e->wind, e->ba, rpm, d_lr, h1);
-        H[0][6 + k] = (h1[0] - h0[0]) / eps; H[1][6 + k] = (h1[1] - h0[1]) / eps;
+        H[0][6 + k] = (h1[0] - h0[0]) / eps; H[1][6 + k] = (h1[1] - h0[1]) / eps; H[2][6 + k] = (h1[2] - h0[2]) / eps;
     }
 }
 
-// the update in parts: each measurement (body x, z), then the correction
+// the update in parts: each measurement (body x, z; y: m 2 with fuse_y), then the correction
 TS_INS_HOT static void ts_ins_aero_meas(TSIns *e, int m) {
     if (!e->aero_pending) return;
+    if (m == 2 && (!e->am.fuse_y || e->aero_u < TS_INS_Y_VMIN)) return;   // (the y channel: in its fit's range)
     ins_real (*H)[INS_N] = e->scrH;
     const ins_real *h0 = e->aero_h0, *z = e->aero_z, *rr = e->aero_r;
     ins_real *dx = e->scrDx;
     if (m == 0) {
         H[0][12] = 1.0f;                    // the bias reads straight through
         H[1][14] = 1.0f;
+        H[2][13] = 1.0f;
         memset(e->scrDx, 0, sizeof(e->scrDx));
     }
     const ins_real r = rr[m];
@@ -455,6 +521,7 @@ TS_INS_HOT static void ts_ins_aero_finish(TSIns *e) {
 static void ts_ins_aero_update(TSIns *e) {
     ts_ins_aero_meas(e, 0);
     ts_ins_aero_meas(e, 1);
+    ts_ins_aero_meas(e, 2);
     ts_ins_aero_finish(e);
 }
 

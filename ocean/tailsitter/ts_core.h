@@ -52,6 +52,10 @@ struct Log {
     // episode -- the trainer only folds ended episodes, which until the runs are several episodes
     // long are mostly crashes): seconds flown, gates, gates within 2 m, summed miss, crashes
     float secs, gates, gates_good, gate_miss, crashes;
+#ifdef TS_JOINT
+    // acro: seconds, summed |rate error| (rad/s x s), crashes, summed elevon |da| and |dda| (deg per decision), decisions
+    float a_secs, a_err, a_yaw, a_crashes, a_du, a_ddu, a_n;
+#endif
 #endif
     float n;
 };
@@ -93,6 +97,8 @@ typedef struct Tailsitter {
     real x[TS_NX];
     real pwm_buf[TS_DELAY_MAX][2];
     int nd, buf_head;
+    real el_buf[TS_DELAY_MAX][2];   // the servos' transport delay (TS_DR_FLIGHT): nde substeps
+    int nde, el_head;
     int k0, tick;
     real wind_mean[3], gust[3], gust_std, gust_tau;
     // the gust's future: gust_buf[(gust_head + k) % TS_GUST_AHEAD] acts k
@@ -245,6 +251,23 @@ static void ts_sample(Tailsitter *env) {
     env->nd = (int)lround(delay / sim_dt);
     if (env->nd < 1) env->nd = 1;
     if (env->nd > TS_DELAY_MAX - 1) env->nd = TS_DELAY_MAX - 1;
+    env->nde = 0;
+#ifdef TS_DR_FLIGHT
+    // the airframe as flown (blackbox 2026-12-16 and 12-25, sim/sysid/derivs.py over three laps) against the
+    // lattice: roll power 1.6-2.1x, pitch power 0.3-0.8x, yaw per differential elevon -1.1 rad/s^2/deg more
+    // at 11 m/s, roll damping 0.3-0.6x, the pitch rate term up to +16 /s more, the servos ~10-30 ms of lag
+    // and 0-18 ms of delay, not 60 ms.  The ranges hold those and the design model
+    d->servo_tau = exp(f * ts_unif(env, log(0.012 / 0.06), 0.0));
+    env->nde = (int)lround(f * ts_unif(env, 0.0, 0.018) / sim_dt);
+    if (env->nde > TS_DELAY_MAX - 1) env->nde = TS_DELAY_MAX - 1;
+    d->elevon = ts_logu(env, 1.1, f);
+    d->k_roll = 1.0 + f * ts_unif(env, 0.0, 1.2);
+    d->k_pitch = 1.0 - f * ts_unif(env, 0.0, 0.7);
+    d->n_da = -f * ts_unif(env, 0.0, 0.0000050);
+    d->l_p = f * ts_unif(env, 0.0, 0.00018);
+    d->m_q = f * ts_unif(env, 0.0, 0.00006);
+    d->m_al = f * ts_unif(env, -0.000025, 0.000005);
+#endif
     real nf = env->obs_noise ? (f < env->noise_cap ? f : env->noise_cap) : 0.0;
     env->noise[0] = 0.05 * nf; env->noise[1] = 0.01 * nf; env->noise[2] = 0.02 * nf;
     env->noise[3] = 0.05 * nf; env->noise[4] = 200.0 * nf;
@@ -260,6 +283,9 @@ static void ts_compute_obs(Tailsitter *env);
 static void ts_ins_start(Tailsitter *env) {
     TSInsParam p;
     ts_ins_default(&p);
+#ifdef TS_JOINT
+    p.gyro_bias_prior = 0.00349f;           // (rnn_policy.c RNN_GB_PRIOR)
+#endif
     if (env->ins_scale > 1.0f) {
         const real l = log(env->ins_scale);
         const ins_real k = (ins_real)exp(ts_unif(env, -l, l));
@@ -295,6 +321,9 @@ static void ts_ins_start(Tailsitter *env) {
             for (int i = 0; i < INS_NF; i++) { am.cx[i] = (ins_real)env->m->fmodel[i]; am.cz[i] = (ins_real)env->m->fmodel[INS_NF + i]; }
             am.cT = (ins_real)env->m->fmodel[2 * INS_NF];
         }
+#ifdef TS_JOINT
+        am.fuse_y = 1;                      // (as the firmware)
+#endif
         env->est.am = am;
         env->est.aero_on = 1;
     }
@@ -389,6 +418,8 @@ static void ts_reset(Tailsitter *env) {
     }
     for (int i = 0; i < TS_DELAY_MAX; i++) { env->pwm_buf[i][0] = env->x[17]; env->pwm_buf[i][1] = env->x[18]; }
     env->buf_head = 0;
+    for (int i = 0; i < TS_DELAY_MAX; i++) { env->el_buf[i][0] = env->x[13]; env->el_buf[i][1] = env->x[14]; }
+    env->el_head = 0;
     // the previous action: the trim's (a = 0)
     for (int i = 0; i < TS_ATN; i++) env->prev_action[i] = 0.0f;
     env->eint[0] = env->eint[1] = env->eint[2] = 0.0;
@@ -527,6 +558,12 @@ static void ts_substep_input(Tailsitter *env, const real u[4], real now[4]) {
     env->pwm_buf[h][0] = u[2];
     env->pwm_buf[h][1] = u[3];
     env->buf_head = (h + 1) % env->nd;
+    if (env->nde > 0) {
+        const int j = env->el_head;
+        now[0] = env->el_buf[j][0]; now[1] = env->el_buf[j][1];
+        env->el_buf[j][0] = u[0]; env->el_buf[j][1] = u[1];
+        env->el_head = (j + 1) % env->nde;
+    }
 }
 
 static void ts_physics(Tailsitter *env, const real u[4]) {

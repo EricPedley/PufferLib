@@ -1,0 +1,74 @@
+--- a/src/sim/tailsitter.cpp
++++ b/src/sim/tailsitter.cpp
+@@ -1,3 +1,7 @@
++#include <cstdlib>
++#include <cstdio>
++#include <cmath>
++#include <algorithm>
+ #include "tailsitter.h"
+ #include <fmt/format.h>
+ #include <cassert>
+@@ -1048,8 +1052,33 @@
+ 
+   // --- servo dynamics ----------------------------------------------------------
+ 
++  // the airframe as flown 2026-12-25 against the lattice (PufferLib5 plant.h TS_DR_FLIGHT, the same formulas):
++  // SIM_FLIGHT=servo_tau,delay_s,k_roll,k_pitch,n_da,l_p,m_q,m_al
++  struct FlightErr { bool on = false; float v[8] = {0.06f, 0, 1, 1, 0, 0, 0, 0}; };
++  static const FlightErr& flightErr(){
++    static const FlightErr e = []{
++      FlightErr r;
++      if (const char* s = std::getenv("SIM_FLIGHT")) {
++        r.on = std::sscanf(s, "%f,%f,%f,%f,%f,%f,%f,%f", r.v, r.v+1, r.v+2, r.v+3, r.v+4, r.v+5, r.v+6, r.v+7) == 8;
++        if (!r.on) { std::fprintf(stderr, "SIM_FLIGHT: 8 numbers\n"); std::exit(2); }
++        std::fprintf(stderr, "SIM_FLIGHT on: %s\n", s);
++      }
++      return r;
++    }();
++    return e;
++  }
++  static float elEff(float deg){
++    const float a = std::fabs(deg);
++    if (a <= 30.0f) return deg;
++    const float e = 30.0f + 15.0f * (1.0f - std::exp(-(a - 30.0f) / 15.0f));
++    return deg < 0.0f ? -e : e;
++  }
++
+   void TailsitterPhysics::updateServos(double dt){
+     const auto& ts = mSimState->stateInit.tailsitter;
++    const FlightErr& fe = flightErr();
++    static float line[2][1024]; static int head[2] = {0, 0};
++    const int nd = fe.on ? std::min(1023, int(std::lround(fe.v[1] / dt))) : 0;
+     for (int side = 0; side < 2; side++){
+       const int idx = clamp(ts.servoIndex[side], 0, 7);
+       const float us = clamp(mSimState->servosPwm[idx],
+@@ -1059,7 +1088,8 @@
+       cmd = clamp(cmd, -ts.elevonMaxDeg, ts.elevonMaxDeg);
+ 
+       // first-order lag combined with a slew-rate limit
+-      const float tau = std::max(ts.servoTauSec, 1e-4f);
++      if (nd > 0) { float& c = line[side][head[side]]; std::swap(c, cmd); head[side] = (head[side] + 1) % nd; }
++      const float tau = std::max(fe.on ? fe.v[0] : ts.servoTauSec, 1e-4f);
+       float rate = (cmd - mServoDeg[side]) / tau;
+       const float rMax = ts.servoRateDps;
+       rate = clamp(rate, -rMax, rMax);
+@@ -1362,6 +1392,19 @@
+       mAero = mAero - cross(wA, lvec);
+     }
+ 
++    if (flightErr().on) {
++      const float* e = flightErr().v;
++      const vec3 vb = xform_inv(basisA, vAir);
++      const float u = std::max(vb[0], 0.0f), u2 = u * u, T = std::max(tMean, 0.0f), us = u * std::sqrt(T);
++      const float eL = elEff(mServoDeg[0]), eR = elEff(mServoDeg[1]), dif = 0.5f * (eL - eR), sym = 0.5f * (eL + eR);
++      mAero[0] += (e[2] - 1.0f) * (0.00000931298f * u2 + 0.000853514f * T + 0.0000748446f * us) * dif;
++      mAero[1] -= (e[3] - 1.0f) * (0.00000213201f * u2 + 0.000201688f * T + 0.00000690532f * us) * sym;
++      mAero[2] += e[4] * u2 * dif;
++      mAero[0] += e[5] * u * wA[0];
++      mAero[1] += e[6] * u * wA[1];
++      mAero[1] += e[7] * u2 * clamp(std::atan2(vb[2], u + 0.5f), -0.35f, 0.35f);
++    }
++
+     // forces to world, integrate velocity
+     // diagnostics: airflow at the CG and the moment split
+     {

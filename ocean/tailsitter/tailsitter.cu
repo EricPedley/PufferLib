@@ -28,12 +28,30 @@ typedef float obs_t;
 // The tracking env underneath (its starts, courses, wind, INS, ending a crash or 30 m+ off
 // the path) is unchanged; its reward and observation are replaced.
 #include "ts_wp_gpu.cuh"
+#ifdef TS_JOINT
+// The joint policy (-DTS_JOINT with TS_GATE TS_GATE_PROC WP_NOSPEED WP_FINE): the manual inputs (RNN ACRO,
+// ts_manual.h) before the gate racer's, each task zeroing the other's; a share man_p_acro of the episodes acro
+#include "ts_manual_gpu.cuh"
+#define GATE_OFF MAN_OBS
+// The teacher (-DTS_BC, TS_TEACHER=FILE): a frozen 2 x 96 joint policy run in the env on the student's own
+// observation; 5 columns after the observation carry the loss weight (man_w_bc) and its four action means.
+// The trainer adds w |mean - teacher|^2 (PUF_BC_COL in algo.cu); the student's weights on them stay zero.
+#ifdef TS_BC
+#define BC_COLS 5
+#define TCH_H 96
+#else
+#define BC_COLS 0
+#endif
+#else
+#define GATE_OFF 0
+#define BC_COLS 0
+#endif
 #ifdef TS_GATE_MODE
 // ... and the task, one-hot [race, hold] (PufferLib's multitask drone: its [hover, race]): hold once a
 // hover-to-hover course's finish is crossed (b.fin), race otherwise
-#define OBS_SIZE (WP_OBS_WIND + 2)
+#define OBS_SIZE (GATE_OFF + WP_OBS_WIND + 2)
 #else
-#define OBS_SIZE WP_OBS_WIND
+#define OBS_SIZE (GATE_OFF + WP_OBS_WIND + BC_COLS)
 #endif
 #define GATE_HOLD 2
 #define GATE_EL 45.0f
@@ -44,6 +62,9 @@ typedef float obs_t;
 #define PUF_STEPS_PER_SEC 250
 #endif
 #define NUM_ATNS TS_ATN
+#if defined(TS_BC) && defined(PUF_BC_COL)
+static_assert(OBS_SIZE == PUF_BC_COL + BC_COLS, "PUF_BC_COL: the first of the teacher's columns");
+#endif
 #define ACT_SIZES {1, 1, 1, 1}
 #define TS_BLOCK 128
 #ifndef TS_WARPS
@@ -224,6 +245,15 @@ struct GateBufs {
     float *prev;        // each env's last action (the observation's)
     float *tobs;        // the tracking observation's scratch (ts_step_end writes it)
     float *ep;          // per env, this episode's: return, gates, gates within 2 m, summed miss, seconds
+#ifdef TS_JOINT
+    TSMan *man;
+    int ins;            // the waypoints' ins (acro flies without)
+    float p_acro, scale, w_du, w_dd, crash;   // [env] man_*
+#ifdef TS_BC
+    float *tw, *th;     // the teacher's weights (encoder, decoder means, layers) and states
+    float w_bc;
+#endif
+#endif
     int *fin;           // per env: a hover-to-hover course's finish crossed (later crossings earn nothing)
 };
 #define GATE_EP 5
@@ -475,6 +505,20 @@ __device__ static int proc_reset(Env *e, GateBufs b, int i) {
 
 __device__ static void gate_start(Env *e, GateBufs b, int i) {
     b.fin[i] = 0;                   // (proc_reset sets it for a start past the finish)
+#ifdef TS_JOINT
+    TSMan *mm = &b.man[i];
+    for (int k = 0; k < 4; k++) { mm->a1[k] = mm->a2[k] = 0.0f; b.prev[4 * i + k] = 0.0f; }
+    for (int k = 0; k < GATE_EP; k++) b.ep[GATE_EP * i + k] = 0.0f;
+    mm->acro = ts_unif(e, 0.0f, 1.0f) < b.p_acro;
+    e->ins = mm->acro ? 0 : b.ins;
+    if (mm->acro) {
+        e->ground_ep = 1e9f;        // no ground: tracking the sticks, wherever they lead
+        b.gate[i] = 1;
+        b.cws[i].hold = 0;
+        man_start(e, mm);
+        return;
+    }
+#endif
 #ifdef TS_GATE_PROC
     b.gate[i] = proc_reset(e, b, i);
 #else
@@ -487,6 +531,11 @@ __device__ static void gate_start(Env *e, GateBufs b, int i) {
 __device__ static void gate_obs(const Env *e, GateBufs b, int i, obs_t *o) {
     const real rt[2] = {e->m->trim_x[15], e->m->trim_x[16]};
     const real wnd[3] = {e->est.wind[0], e->est.wind[1], e->est.wind[2]};
+#ifdef TS_JOINT
+    man_obs(&b.man[i], e->x, rt, b.prev + 4 * i, o);
+    o += GATE_OFF;
+    if (b.man[i].acro) { for (int k = 0; k < WP_OBS_WIND; k++) o[k] = 0.0f; return; }
+#endif
     wp_obs_wind(gset(e, b, i), b.gate[i], gview(e), rt, b.prev + 4 * i, wnd, o);
 #ifdef TS_GATE_MODE
     o[WP_OBS_WIND] = b.fin[i] ? 0.0f : 1.0f;
@@ -528,12 +577,34 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
         for (int k = 0; k < TS_ATN; k++) s->acts[k] = tanhf(actions[(size_t)i * NUM_ATNS + k]);
         q->rew = 0.0f;
         q->done = 0;
+#ifdef TS_JOINT
+        {
+            TSMan *mm = &b.man[i];
+            float du = 0.0f, dd = 0.0f, s1 = 0.0f, s2 = 0.0f;
+            for (int k = 0; k < TS_ATN; k++) {
+                if (mm->acro) {                              // (the firmware clips acro's means, tanh for the gates)
+                    const float v = actions[(size_t)i * NUM_ATNS + k];
+                    s->acts[k] = v < -1.0f ? -1.0f : (v > 1.0f ? 1.0f : (v == v ? v : 0.0f));
+                }
+                const float d1 = s->acts[k] - mm->a1[k], d2 = s->acts[k] - 2.0f * mm->a1[k] + mm->a2[k];
+                du += d1 * d1; dd += d2 * d2;
+                if (k < 2) { s1 += 0.5f * fabsf(d1); s2 += 0.5f * fabsf(d2); }
+                mm->a2[k] = mm->a1[k]; mm->a1[k] = s->acts[k];
+            }
+            // (acro in its own scale; the gates' w_da is in the reward below, the second difference here for both)
+            q->rew -= mm->acro ? b.scale * (b.w_du * du + b.w_dd * dd) : e->w_da * b.w_dd * dd;
+            if (mm->acro) { e->log.a_du += 45.0f * s1; e->log.a_ddu += 45.0f * s2; e->log.a_n += 1.0f; }
+        }
+#endif
     }
     for (int h = 0; h < GATE_HOLD; h++) {
         if (lane == 0) {
             const TSModel *m = e->m;
             for (int c = 0; c < 2; c++) s->u[c] = ts_clip(m->trim_u[c] + s->acts[c] * GATE_EL, -m->emax, m->emax);
             for (int c = 2; c < 4; c++) s->u[c] = ts_clip(m->trim_u[c] + s->acts[c] * GATE_PWM, TS_PWM_MIN, 1.0f);
+#ifdef TS_JOINT
+            if (b.man[i].acro) { man_pilot(e, &b.man[i], m->ctrl_dt); man_input(m->trim_u, m->emax, s->acts, b.man[i].thr, s->u); }
+#endif
             s->da2 = 0.0f; s->a2 = 0.0f;
             for (int k = 0; k < 4; k++) { float d = s->acts[k] - e->prev_action[k]; s->da2 += d * d; s->a2 += s->acts[k] * s->acts[k]; }
             memcpy(e->xprev, e->x, sizeof(e->xprev));
@@ -550,6 +621,14 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
         for (int k = 0; k < nsub; k++) {
             if (lane == 0) {
                 real now[4];
+#ifdef TS_JOINT
+                if (b.man[i].acro) {
+                    real uf[4] = {0.0f, 0.0f, s->u[2], s->u[3]};
+                    const real kf = 1.0f - expf(-dt * 2.0f * TS_PI * MAN_OUT_LPF);
+                    for (int c = 0; c < 2; c++) uf[c] = b.man[i].elf[c] += kf * (s->u[c] - b.man[i].elf[c]);
+                    ts_substep_input(e, uf, now);
+                } else
+#endif
                 ts_substep_input(e, s->u, now);
                 ts_step_pre(&e->plant, e->x, now, dt, s->mt, s->pwmf);
                 ts_accel_pre(&e->plant, e->x, &s->L, s->vel, s->el);
@@ -574,6 +653,26 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
             real d1 = sqrtf(dx * dx + dy * dy + dz * dz);
             real om2 = e->x[10] * e->x[10] + e->x[11] * e->x[11] + e->x[12] * e->x[12];
             const float n0 = e->log.n, c0 = e->log.crash;
+#ifdef TS_JOINT
+            if (b.man[i].acro) {
+                TSMan *mm = &b.man[i];
+                Log *l = &e->log;
+                const float cdt = e->m->ctrl_dt;
+                real err, yaw = fabsf(e->x[12] - mm->sp[2]);
+                float r = b.scale * man_reward(mm, e->x, &err);
+                man_sense(e, mm, e->xprev + 3, cdt);
+                ts_step_end(e, s->acts, s->da2, s->a2);
+                const int term = terminals[i] > 0.0f, crashed = term && l->n > n0 && l->crash > c0;
+                l->a_secs += cdt;
+                l->n += 1e-6f;
+                if (crashed) { r = -b.crash; l->a_crashes += 1.0f; }
+                else { l->a_err += (float)err * cdt; l->a_yaw += (float)yaw * cdt; }
+                b.ep[GATE_EP * i] += r;
+                if (term) { l->episode_return += b.ep[GATE_EP * i]; gate_start(e, b, i); }
+                q->rew += r;
+                q->done = term;
+            } else {
+#endif
             ts_step_end(e, s->acts, s->da2, s->a2);          // INS, ending, reset (its reward replaced)
             int term = terminals[i] > 0.0f;
             int crashed = term && e->log.n > n0 && e->log.crash > c0;
@@ -629,6 +728,9 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
             }
             q->rew += r;
             q->done = term;
+#ifdef TS_JOINT
+            }
+#endif
         }
         __syncwarp();
         if (q->done) break;
@@ -639,6 +741,46 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
         if (!q->done) for (int k = 0; k < 4; k++) b.prev[4 * i + k] = s->acts[k];
         gate_obs(e, b, i, observations + (size_t)i * OBS_SIZE);
     }
+}
+#endif
+
+#ifdef TS_BC
+// one airframe per block, a thread per hidden unit
+__global__ void ts_kteacher(obs_t *observations, const float *terminals, int n, GateBufs b) {
+    __shared__ float x[TCH_H];
+    const int i = blockIdx.x, r = threadIdx.x;
+    if (i >= n) return;
+    constexpr int NO = GATE_OFF + WP_OBS_WIND;
+    obs_t *o = observations + (size_t)i * OBS_SIZE;
+    float *h = b.th + (size_t)i * 2 * TCH_H;
+    const float *We = b.tw, *Wd = We + TCH_H * NO, *Wl = Wd + 4 * TCH_H;
+    if (terminals[i] > 0.0f) { h[r] = 0.0f; h[TCH_H + r] = 0.0f; }
+    float v = 0.0f;
+    for (int k = 0; k < NO; k++) v += We[r * NO + k] * (float)o[k];
+    for (int l = 0; l < 2; l++) {
+        x[r] = v;
+        __syncthreads();
+        float c[3] = {0.0f, 0.0f, 0.0f};
+        for (int j = 0; j < 3; j++) {
+            const float *w = Wl + (size_t)(l * 3 * TCH_H + j * TCH_H + r) * TCH_H;
+            for (int k = 0; k < TCH_H; k++) c[j] += w[k] * x[k];
+        }
+        const float g = c[0] >= 0.0f ? c[0] + 0.5f : 1.0f / (1.0f + expf(-c[0])), z = 1.0f / (1.0f + expf(-c[1]));
+        const float pg = 1.0f / (1.0f + expf(-c[2]));
+        h[l * TCH_H + r] += z * (g - h[l * TCH_H + r]);
+        v = pg * h[l * TCH_H + r] + (1.0f - pg) * v;
+        __syncthreads();
+    }
+    x[r] = v;
+    __syncthreads();
+    if (r < 4) {
+        float a = 0.0f;
+        for (int k = 0; k < TCH_H; k++) a += Wd[r * TCH_H + k] * x[k];
+        if (b.man[i].acro) a = a < -1.0f ? -1.0f : (a > 1.0f ? 1.0f : a);
+        else a = a < -2.5f ? -2.5f : (a > 2.5f ? 2.5f : a);         // (before the tanh)
+        o[NO + 1 + r] = a;
+    }
+    if (r == 4) o[NO] = b.w_bc;
 }
 #endif
 
@@ -685,6 +827,39 @@ Env* puf_vec_create(int n, Dict* env_kwargs,
         assert(cudaMalloc(&g_gb.cws, sizeof(WPSet) * n) == cudaSuccess);
         fprintf(stderr, "TS_GATE_PROC: procedural courses and starts, no reference\n");
 #endif
+#ifdef TS_JOINT
+        assert(cudaMalloc(&g_gb.man, sizeof(TSMan) * n) == cudaSuccess);
+        cudaMemset(g_gb.man, 0, sizeof(TSMan) * n);
+        g_gb.ins = (int)dict_get(env_kwargs, "ins");
+        g_gb.p_acro = dict_get(env_kwargs, "man_p_acro");
+        g_gb.scale = dict_get(env_kwargs, "man_scale");
+        g_gb.w_du = dict_get(env_kwargs, "man_w_du");
+        g_gb.w_dd = dict_get(env_kwargs, "man_w_dd");
+        g_gb.crash = dict_get(env_kwargs, "man_crash");
+#ifdef TS_BC
+        {
+            const char *tp = getenv("TS_TEACHER");
+            assert(tp && "TS_BC needs TS_TEACHER=FILE (2 x 96, 71 observations)");
+            const int no = GATE_OFF + WP_OBS_WIND, ne = TCH_H * no, nd = 5 * TCH_H, nl = 2 * 3 * TCH_H * TCH_H;
+            float *raw = (float *)malloc(sizeof(float) * (ne + nd + 4 + nl + 1));
+            FILE *tf = fopen(tp, "rb");
+            assert(tf);
+            const size_t got = fread(raw, 4, ne + nd + 4 + nl + 1, tf);
+            fclose(tf);
+            assert((int)got == ne + nd + 4 + nl && "teacher size");     // (every block a multiple of 4 floats)
+            float *w = (float *)malloc(sizeof(float) * (ne + 4 * TCH_H + nl));
+            memcpy(w, raw, 4 * (ne + 4 * TCH_H));                        // (the value row dropped)
+            memcpy(w + ne + 4 * TCH_H, raw + ne + nd + 4, 4 * nl);
+            g_gb.tw = (float *)ts_dcopy(w, sizeof(float) * (ne + 4 * TCH_H + nl));
+            free(raw); free(w);
+            assert(cudaMalloc(&g_gb.th, sizeof(float) * 2 * TCH_H * n) == cudaSuccess);
+            cudaMemset(g_gb.th, 0, sizeof(float) * 2 * TCH_H * n);
+            g_gb.w_bc = dict_get(env_kwargs, "man_w_bc");
+            fprintf(stderr, "TS_BC: teacher %s, weight %.3f\n", tp, g_gb.w_bc);
+        }
+#endif
+        fprintf(stderr, "TS_JOINT: acro share %.2f, scale %.4f, w_du %.3f, w_dd %.3f\n", g_gb.p_acro, g_gb.scale, g_gb.w_du, g_gb.w_dd);
+#endif
         fprintf(stderr, "TS_GATE: %d gate sets, observation %d, action held %d control steps\n", nw, OBS_SIZE, GATE_HOLD);
     }
 #endif
@@ -730,6 +905,9 @@ void puf_step(Env*) {
     if (1) {
         ts_kstep_gate<<<(g_gpu.n + TS_WARPS - 1) / TS_WARPS, 32 * TS_WARPS, 0, g_gpu.stream>>>(
             g_gpu.envs, g_gpu.observations, g_gpu.actions, g_gpu.rewards, g_gpu.terminals, g_gpu.n, g_gb);
+#ifdef TS_BC
+        ts_kteacher<<<g_gpu.n, TCH_H, 0, g_gpu.stream>>>(g_gpu.observations, g_gpu.terminals, g_gpu.n, g_gb);
+#endif
     } else
 #endif
     if (g_ts_thread_kernel) {
@@ -770,8 +948,27 @@ void puf_log(Log* log, Dict* out) {
     // while runs are short against an episode)
     const double t10 = log->secs > 0 ? 10.0 / log->secs : 0.0;
     const double score = (log->gates_good - 10.0 * log->crashes) * t10;
+#ifdef TS_JOINT
+    // the joint score: the gates' (about 4 good ones per 10 s when raced well) and acro's rate error and
+    // crashes, each task worth about 1 (the elevon chatter, exploration noise included, is only reported)
+    {
+        const double as = log->a_secs > 0 ? log->a_secs : 1.0, an = log->a_n > 0 ? log->a_n : 1.0, r2d = 57.29577951;
+        const double ae = r2d * log->a_err / as, ac = 60.0 * log->a_crashes / as, dd = log->a_ddu / an;
+        const double acro = 1.0 - ae / 100.0 - 0.3 * ac;
+        dict_set(out, "perf", score / 4.0 + acro);
+        dict_set(out, "score", score / 4.0 + acro);
+        dict_set(out, "gate_score", score);
+        dict_set(out, "acro_score", acro);
+        dict_set(out, "acro_err_dps", ae);
+        dict_set(out, "acro_yaw_dps", r2d * log->a_yaw / as);
+        dict_set(out, "acro_crash_min", ac);
+        dict_set(out, "acro_el_step", log->a_du / an);
+        dict_set(out, "acro_el_chatter", dd);
+    }
+#else
     dict_set(out, "perf", score);
     dict_set(out, "score", score);
+#endif
     dict_set(out, "good_gates_per_10s", log->gates_good * t10);
     dict_set(out, "gates_per_10s", log->gates * t10);
     dict_set(out, "crashes_per_10s", log->crashes * t10);

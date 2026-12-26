@@ -572,12 +572,25 @@ __global__ void assemble_decoder_grad(
     dst[idx] = from_float((col < od) ? grad_logits[row * od + col] : grad_value[row]);
 }
 
+#ifdef PUF_BC_COL
+// the teacher's columns (PUF_BC_COL: a weight, then the action means) reach only the loss: zeroed in the
+// encoder's saved input, their weights' gradients are zero (a warm start with zero weights keeps them zero)
+__global__ void bc_zero_cols(precision_t* x, int rows, int cols) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < rows) for (int c = PUF_BC_COL; c < cols; c++) x[(size_t)i * cols + c] = from_float(0.0f);
+}
+#endif
+
 Prec encoder_forward(void* w, void* activations, Prec input, cudaStream_t stream) {
     EncoderWeights* ew = (EncoderWeights*)w;
     EncoderActivations* a = (EncoderActivations*)activations;
     // Train acts register saved_input; rollout acts leave it null.
     if (a->saved_input.data) {
         puf_copy(&a->saved_input, &input, stream);
+#ifdef PUF_BC_COL
+        bc_zero_cols<<<(a->saved_input.shape[0] + 255) / 256, 256, 0, stream>>>(
+            a->saved_input.data, a->saved_input.shape[0], ew->in_dim);
+#endif
     }
     puf_mm(&input, &ew->weight, &a->out, stream);
     return a->out;
@@ -1333,6 +1346,10 @@ struct PPOGraphArgs {
     const precision_t* advantages;
     const precision_t* values;
     const precision_t* returns;
+#ifdef PUF_BC_COL
+    const precision_t* obs;     // (the teacher's columns)
+    int obs_size;
+#endif
 };
 
 struct PPOKernelArgs {
@@ -1575,6 +1592,12 @@ __global__ void ppo_loss_compute(
                 float var = std * std;
                 float diff = c_action - mean;
                 a.grad_logits[at_base + h] = d_new_logp * diff / var;
+#ifdef PUF_BC_COL
+                {
+                    const precision_t* bo = g.obs + (size_t)nt * g.obs_size + PUF_BC_COL;
+                    a.grad_logits[at_base + h] += 2.0f * to_float(bo[0]) * (mean - to_float(bo[1 + h])) * inv_NT;
+                }
+#endif
                 a.grad_logstd[nt * a.num_atns + h] =
                     d_new_logp * (diff * diff / var - 1.0f) + d_entropy_term;
             }
@@ -1679,6 +1702,10 @@ void ppo_loss_fwd_bwd(
         .advantages = graph.mb_advantages.data,
         .values = graph.mb_values.data,
         .returns = graph.mb_returns.data,
+#ifdef PUF_BC_COL
+        .obs = graph.mb_obs.data,
+        .obs_size = (int)(numel(graph.mb_obs.shape) / total),
+#endif
     };
 
     PPOKernelArgs args = {
@@ -1737,7 +1764,7 @@ __global__ void puff_advantage(const precision_t* values,
         const precision_t* importance, precision_t* advantages,
         precision_t* returns,
         float gamma, float lambda, float rho_clip, float c_clip,
-        int num_steps, int horizon) {
+        int num_steps, int horizon, const precision_t* obs, int obs_size) {
     int row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= num_steps) return;
     int off = row * horizon;
@@ -1767,10 +1794,18 @@ __global__ void puff_advantage(const precision_t* values,
         #pragma unroll
         for (int i = i0; i >= 0; i--) {
             float nnt = 1.f - next_d;
+#ifdef PUF_GAMMA2_COL
+            // a second discount where the observation's column is set (the joint's waypoint one-hot);
+            // the config's gamma / lambda elsewhere
+            const bool g2 = to_float(obs[((size_t)(off + seg * ADV_VEC_WIDTH + i)) * obs_size + PUF_GAMMA2_COL]) > 0.5f;
+            const float gamma_i = g2 ? (float)PUF_GAMMA2 : gamma, lambda_i = g2 ? (float)PUF_LAMBDA2 : lambda;
+#else
+            const float gamma_i = gamma, lambda_i = lambda;
+#endif
             float rho_t = fminf(imp[i], rho_clip);
             float c_t = fminf(imp[i], c_clip);
-            float delta = rho_t * (next_r + gamma * next_v * nnt - v[i]);
-            lastlam = delta + gamma * lambda * c_t * lastlam * nnt;
+            float delta = rho_t * (next_r + gamma_i * next_v * nnt - v[i]);
+            lastlam = delta + gamma_i * lambda_i * c_t * lastlam * nnt;
             adv[i] = lastlam;
             next_v = v[i]; next_d = d[i]; next_r = r[i];
         }

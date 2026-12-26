@@ -1535,7 +1535,8 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
             hypers->vtrace ? graph.mb_imp.data : NULL,
             graph.mb_advantages.data, graph.mb_gae_v.data,
             hypers->gamma, hypers->gae_lambda,
-            hypers->vtrace_rho_clip, hypers->vtrace_c_clip, Nmb, Tmb);
+            hypers->vtrace_rho_clip, hypers->vtrace_c_clip, Nmb, Tmb,
+            graph.mb_obs.data, obs_size);
         graph.mb_returns = graph.mb_gae_v;
 
         ppo_loss_fwd_bwd(dec, p_logstd, graph,
@@ -2919,6 +2920,12 @@ static EvalResult eval_loop(Ini* ini, PuffeRL* p, int mode, int verbose,
             result.draw = dict_get(&el, "env/draw_rate");
         }
         result.games = (int)n;
+        if (!render && !board) {        // every env metric, for scripts
+            printf("\n");
+            for (int i = 0; i < el.size; i++) {
+                if (strncmp(el.items[i].key, "env/", 4) == 0) printf("EVAL %s=%.6g\n", el.items[i].key + 4, el.items[i].value);
+            }
+        }
         dict_clear(&el);
         return result;
     }
