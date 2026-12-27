@@ -1,0 +1,14 @@
+--- a/src/sim/bf.cpp
++++ b/src/sim/bf.cpp
+@@ -319,7 +319,10 @@
+       if (!started) {
+         TSInsParam p;
+         ts_ins_default(&p);
+-        ts_sens_reset(&gpsSim, &p, 12345u, x, x + 3);
++        // SIM_GPS_SEED: the sensors' draw (12345: the one every flight had); SIM_GPS_DRIFT: x the position drift's size
++        const char* gs = std::getenv("SIM_GPS_SEED"); const char* gd = std::getenv("SIM_GPS_DRIFT");
++        if (gd) { p.gps_ph *= std::atof(gd); p.gps_pv *= std::atof(gd); }
++        ts_sens_reset(&gpsSim, &p, gs ? (unsigned)std::atoi(gs) * 2654435761u + 12345u : 12345u, x, x + 3);
+         memcpy(xPrev, x, sizeof(xPrev));
+         lastUs = BF::micros_passed;
+         started = true;

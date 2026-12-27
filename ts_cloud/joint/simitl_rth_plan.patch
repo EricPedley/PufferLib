@@ -1,0 +1,46 @@
+diff -ruN a2/tools/simitl-wing/main.cpp b2/tools/simitl-wing/main.cpp
+--- a2/tools/simitl-wing/main.cpp	2026-12-27 02:39:58.280885666 -0800
++++ b2/tools/simitl-wing/main.cpp	2026-12-27 02:39:58.282885666 -0800
+@@ -454,7 +454,7 @@
+ // plan.csv rows "t,x,y,z,rnn[,seed]" (t from arming, s): the pilot's target position
+ // (world, y up, the takeoff spot at the origin) and the RNN switch, each held until
+ // the next row.  rnn: 0 off, 1 RNN (AUX3 high), 2 RNN ACRO (AUX3 mid), 3 Betaflight's acro
+-// (TAILSITTER ANGLE off); in 2 and 3 the sticks are an acro pilot's (the training env's:
++// (TAILSITTER ANGLE off), 4 RNN RTH (AUX4 high), 5 RNN RTH with RNN high; in 2 and 3 the sticks are an acro pilot's (the training env's:
+ // ts_manual.cuh man_axis_segment -- per axis a target held 0.2-2.5 s, approached with a
+ // lag), its random sequence from seed: the same seed, the same sticks.  The pilot: a human-paced position loop (150 ms reaction, a few
+ // m/s^2) on the true state, tilt sticks along the airframe's belly and right wing,
+@@ -621,8 +621,10 @@
+       in.rcData[5] = 1.0f;                       // TAILSITTER ANGLE
+       const int sw = int(r[4] + 0.5f);
+       in.rcData[6] = sw == 1 ? 1.0f : (sw == 2 ? 0.0f : -1.0f);   // RNN high, RNN ACRO mid
++      if (sw == 4 || sw == 5) in.rcData[7] = 1.0f;                // RNN RTH (AUX4 high), 5: over RNN high
++      if (sw == 5) in.rcData[6] = 1.0f;
+       if (sw == 3) in.rcData[5] = -1.0f;         // Betaflight's acro: its rate PID
+-      if (sw >= 2) {
++      if (sw == 2 || sw == 3) {
+         // the acro pilot: a fresh sequence where the row's seed changes
+         if (acroSeed != int(r[5]) || acroK != k) {
+           acroSeed = int(r[5]);
+--- a/extern/betaflightext/src/main/cli/settings.c
++++ b/extern/betaflightext/src/main/cli/settings.c
+@@ -62,6 +62,7 @@
+ #include "flight/imu.h"
+ #include "flight/mixer.h"
+ #include "flight/indi.h"
++#include "flight/rnn_policy.h"
+ #include "flight/pid.h"
+ #include "flight/position.h"
+ #include "flight/rpm_filter.h"
+@@ -1564,6 +1565,11 @@
+     { "indi_att_fwd_pitch_max",     VAR_UINT8  | MASTER_VALUE, .config.minmaxUnsigned = { 0, 80 }, PG_INDI_CONFIG, offsetof(indiConfig_t, att_fwd_pitch_max) },
+ #endif
+ 
++#ifdef USE_RNN_POLICY
++    // m above home: the way home and the hover there (kept if it engages higher)
++    { "rnn_rth_alt",                VAR_UINT8  | MASTER_VALUE, .config.minmaxUnsigned = { RNN_RTH_ALT_MIN, RNN_RTH_ALT_MAX }, PG_RNN_CONFIG, offsetof(rnnConfig_t, rthAlt) },
++#endif
++
+ // PG_TELEMETRY_CONFIG
+ #ifdef USE_TELEMETRY
+     { "tlm_inverted",               VAR_UINT8  | MASTER_VALUE | MODE_LOOKUP, .config.lookup = { TABLE_OFF_ON }, PG_TELEMETRY_CONFIG, offsetof(telemetryConfig_t, telemetry_inverted) },

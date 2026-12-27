@@ -1,0 +1,487 @@
+diff -ruN a/src/main/cli/settings.c b/src/main/cli/settings.c
+--- a/src/main/cli/settings.c	2026-12-27 10:35:57.993691871 -0800
++++ b/src/main/cli/settings.c	2026-12-27 10:35:57.994691871 -0800
+@@ -61,6 +61,7 @@
+ #include "flight/gps_rescue.h"
+ #include "flight/imu.h"
+ #include "flight/indi.h"
++#include "flight/rnn_policy.h"
+ #include "flight/mixer.h"
+ #include "flight/pid.h"
+ #include "flight/position.h"
+@@ -1564,6 +1565,11 @@
+     { "indi_att_fwd_pitch_max",     VAR_UINT8  | MASTER_VALUE, .config.minmaxUnsigned = { 0, 80 }, PG_INDI_CONFIG, offsetof(indiConfig_t, att_fwd_pitch_max) },
+ #endif
+ 
++#ifdef USE_RNN_POLICY
++    // m above home: the way home and the hover there (kept if it engages higher)
++    { "rnn_rth_alt",                VAR_UINT8  | MASTER_VALUE, .config.minmaxUnsigned = { RNN_RTH_ALT_MIN, RNN_RTH_ALT_MAX }, PG_RNN_CONFIG, offsetof(rnnConfig_t, rthAlt) },
++#endif
++
+ // PG_TELEMETRY_CONFIG
+ #ifdef USE_TELEMETRY
+     { "tlm_inverted",               VAR_UINT8  | MASTER_VALUE | MODE_LOOKUP, .config.lookup = { TABLE_OFF_ON }, PG_TELEMETRY_CONFIG, offsetof(telemetryConfig_t, telemetry_inverted) },
+diff -ruN a/src/main/fc/rc_modes.h b/src/main/fc/rc_modes.h
+--- a/src/main/fc/rc_modes.h	2026-12-27 10:35:57.962691870 -0800
++++ b/src/main/fc/rc_modes.h	2026-12-27 10:35:57.963691870 -0800
+@@ -89,6 +89,7 @@
+     BOXINDI,                // INDI rate control on roll/pitch (flight/indi.c); appended likewise
+     BOXRNN,                 // the recurrent policy flies (flight/rnn_policy.c); no flight-mode bit
+     BOXRNNACRO,             // (joint data) the policy flies acro: the pilot's stick rates; before BOXRNN
++    BOXRNNRTH,              // the policy flies home and hovers there, over both of the others
+     CHECKBOX_ITEM_COUNT
+ } boxId_e;
+ 
+diff -ruN a/src/main/flight/rnn_policy.c b/src/main/flight/rnn_policy.c
+--- a/src/main/flight/rnn_policy.c	2026-12-27 10:35:57.968691870 -0800
++++ b/src/main/flight/rnn_policy.c	2026-12-27 10:35:57.969691870 -0800
+@@ -49,6 +49,15 @@
+ 
+ #include "flight/rnn_policy.h"
+ #include "flight/rnn_policy_data.h"
++
++#ifndef RNN_HOST_TEST
++#include "pg/pg_ids.h"
++PG_REGISTER_WITH_RESET_TEMPLATE(rnnConfig_t, rnnConfig, PG_RNN_CONFIG, 0);
++PG_RESET_TEMPLATE(rnnConfig_t, rnnConfig,
++    .rthAlt = 20,
++);
++#endif
++
+ #ifndef RNN_WP_NOSPEED
+ #define RNN_WP_NOSPEED 0                   // (data exported before it: gate speeds in the observation)
+ #endif
+@@ -253,9 +262,11 @@
+ // the course: waypoint 0 the start (hover), the last on it, gates 1 .. crsN - 1 (ts_wp.h's
+ // WPSet); the built-in lap (rnn_wp_*, anchored where the policy engages) or, on the FC,
+ // the uploaded mission's (absolute, in the INS's local frame: rnnPolicyCourseFromMission)
+-#define RNN_NWP_MAX 33
++#define RNN_NWP_MAX 48                     // a mission's (RNN_NWP_MISSION) and the way to it (courseFrom)
++#define RNN_NWP_MISSION 33
+ static int crsN;
+ static float crsP[RNN_NWP_MAX][3], crsNrm[RNN_NWP_MAX][3], crsV[RNN_NWP_MAX];
++static int crsWrap = 1;                    // the gate after the last one (1; past the way to the course: courseFrom)
+ static bool crsAbsolute;
+ static bool crsHold;                       // a hover-to-hover course: the last gate (the finish) held, no next lap
+ static int decimPhase;                     // steps since engaging (RNN_DECIM: the network decides on multiples)
+@@ -272,6 +283,7 @@
+     memcpy(crsV, rnn_wp_v, sizeof(float) * RNN_NWP);
+     crsAbsolute = false;
+     crsHold = false;
++    crsWrap = 1;
+ }
+ 
+ // gate normals (ts_wp.h wp_load_prefix): the chord of the neighbours, the loop wrapping
+@@ -280,7 +292,7 @@
+ {
+     const int n = crsN;
+     for (int i = 0; i < n; i++) {
+-        const int ip = i == 0 ? n - 2 : i - 1, in = i == n - 1 ? 1 : i + 1;
++        const int ip = i == 0 ? n - 2 : i - 1, in = i == n - 1 ? crsWrap : i + 1;
+         float v[3];
+         for (int a = 0; a < 3; a++) v[a] = crsP[in][a] - crsP[ip][a];
+         float nv = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+@@ -301,11 +313,15 @@
+ #define RNN_CRS_VMAX 9.0f
+ static void courseSpeeds(bool loop)
+ {
++#if RNN_WP_NOSPEED
++    (void)loop;                            // (not in the observation: no arc cosines when it engages)
++    return;
++#endif
+     const int n = crsN;
+     crsV[0] = 0.0f;
+     for (int i = 1; i < n; i++) {
+         const float *p0 = crsP[i - 1], *p1 = crsP[i];
+-        const float *p2 = crsP[i + 1 < n ? i + 1 : (loop ? 1 : i)];
++        const float *p2 = crsP[i + 1 < n ? i + 1 : (loop ? crsWrap : i)];
+         float u1[3], u2[3];
+         for (int a = 0; a < 3; a++) { u1[a] = p1[a] - p0[a]; u2[a] = p2[a] - p1[a]; }
+         const float n1 = sqrtf(u1[0] * u1[0] + u1[1] * u1[1] + u1[2] * u1[2]);
+@@ -329,7 +345,7 @@
+ // a course from waypoints (local frame): closed onto the first if it is not already
+ bool rnnPolicySetCourse(const float (*wp)[3], int n)
+ {
+-    if (n < 3 || n > RNN_NWP_MAX - 1) return false;
++    if (n < 3 || n > RNN_NWP_MISSION - 1) return false;
+     for (int i = 0; i < n; i++) memcpy(crsP[i], wp[i], sizeof(crsP[i]));
+     const float dx = wp[n - 1][0] - wp[0][0], dy = wp[n - 1][1] - wp[0][1], dz = wp[n - 1][2] - wp[0][2];
+     const bool loop = dx * dx + dy * dy + dz * dz > 1.0f;
+@@ -338,6 +354,7 @@
+         n++;
+     }
+     crsN = n;
++    crsWrap = 1;
+     crsHold = !loop;                       // a mission ending on its start: hover to hover, the finish held
+     courseNormals();
+     courseSpeeds(loop);
+@@ -345,6 +362,69 @@
+     return true;
+ }
+ 
++// The way to the course from wherever it engages (p): gates on the straight line to the first waypoint,
++// RNN_WAY_LEG apart (more on a long way; the training courses' legs: 4 - 60 m), then the course from its first waypoint on; a
++// loop's later laps skip the way.  Within RNN_WAY_MIN of the first waypoint: the course as it is
++#define RNN_WAY_MIN 3.0f
++#define RNN_WAY_NEAR 4.0f
++#ifndef RNN_WAY_LEG
++#define RNN_WAY_LEG 6.0f
++#endif
++static void courseFrom(const float p[3])
++{
++    float d[3], dn = 0.0f;
++    for (int a = 0; a < 3; a++) { d[a] = crsP[0][a] - p[a]; dn += d[a] * d[a]; }
++    dn = sqrtf(dn);
++    if (dn < RNN_WAY_MIN) return;
++    int k = 1 + (int)(dn / RNN_WAY_LEG);
++    if (k > RNN_NWP_MAX - crsN) k = RNN_NWP_MAX - crsN;
++    memmove(crsP[k], crsP[0], sizeof(crsP[0]) * crsN);
++    for (int i = 0; i < k; i++) {
++        for (int a = 0; a < 3; a++) crsP[i][a] = p[a] + d[a] * (float)i / (float)k;
++    }
++    crsN += k;
++    crsWrap = k + 1;
++    courseNormals();
++    courseSpeeds(!crsHold);
++}
++
++// The way home: a climb of about 45 deg toward home up to its height, then level gates to the point to hover
++// at, held (a slope all the way would stay low, over whatever is there, for most of it)
++void rnnPolicySetHome(const float p[3], const float home[3])
++{
++    float d[3], c[3];
++    for (int a = 0; a < 3; a++) d[a] = home[a] - p[a];
++    const float dh = sqrtf(d[0] * d[0] + d[2] * d[2]), up = d[1];
++    const float f = (up > RNN_WAY_MIN && dh > up) ? up / dh : 1.0f;      // the climb's part of the ground distance
++    c[0] = p[0] + f * d[0]; c[1] = home[1]; c[2] = p[2] + f * d[2];
++    const float l1 = sqrtf(f * f * dh * dh + up * up), l2 = (1.0f - f) * dh;
++    int k1 = 1 + (int)(l1 / RNN_WAY_LEG), k2 = l2 > 0.5f ? 1 + (int)(l2 / RNN_WAY_LEG) : 0;
++    // (the climb's gates stay close, up to 100 m of it: with them farther apart it hovered 8 m short of the top)
++    if (k1 > RNN_NWP_MAX / 2) k1 = RNN_NWP_MAX / 2;
++    if (k2 > RNN_NWP_MAX - 2 - k1) k2 = RNN_NWP_MAX - 2 - k1;
++    // (level, or already at its height: one leg, of up to all the gates)
++    if (up <= RNN_WAY_MIN) { k1 = 1 + (int)(l1 / RNN_WAY_LEG); if (k1 > RNN_NWP_MAX - 1) k1 = RNN_NWP_MAX - 1; }
++    int n = 0;
++    for (int i = 0; i <= k1; i++, n++) {
++        for (int a = 0; a < 3; a++) crsP[n][a] = p[a] + (c[a] - p[a]) * (float)i / (float)k1;
++    }
++    for (int i = 1; i <= k2; i++, n++) {
++        for (int a = 0; a < 3; a++) crsP[n][a] = c[a] + (home[a] - c[a]) * (float)i / (float)k2;
++    }
++    crsN = n;
++    crsHold = true;
++    crsAbsolute = true;
++    crsWrap = n - 1;                       // (the last gate's normal: the direction of arrival)
++    courseNormals();
++    courseSpeeds(false);
++    // the hover's normal horizontal, as the training courses' finishes
++    float *nn = crsNrm[n - 1];
++    const float nh = sqrtf(nn[0] * nn[0] + nn[2] * nn[2]);
++    nn[0] = nh > 0.1f ? nn[0] / nh : 0.0f;
++    nn[1] = 0.0f;
++    nn[2] = nh > 0.1f ? nn[2] / nh : 1.0f;
++}
++
+ void rnnPolicyReset(const float p[3])
+ {
+     memset(h, 0, sizeof(h));
+@@ -363,7 +443,7 @@
+ int rnnPolicyRefIndex(void) { return gate; }
+ const float *rnnPolicyObs(void) { return obs; }
+ 
+-static inline int wpNext(int g) { return g + 1 < crsN ? g + 1 : (crsHold ? g : 1); }
++static inline int wpNext(int g) { return g + 1 < crsN ? g + 1 : (crsHold ? g : crsWrap); }
+ 
+ static inline float wpSide(int g, const float *p)
+ {
+@@ -687,6 +767,12 @@
+             gate = wpNext(gate);
+         }
+     }
++    // the way to the course, or home: only its line matters, so near a gate is past it (descending steeply
++    // the policy can hover just short of one)
++    if (gate < crsWrap - 1) {
++        const float dx = p[0] - crsP[gate][0], dy = p[1] - crsP[gate][1], dz = p[2] - crsP[gate][2];
++        if (dx * dx + dy * dy + dz * dz < RNN_WAY_NEAR * RNN_WAY_NEAR) gate++;
++    }
+     memcpy(pPrev, p, sizeof(pPrev));
+     started = true;
+ }
+@@ -775,7 +861,9 @@
+ static float servoUs[2] = {1500.0f, 1500.0f};        // the elevon servos' last written pulse
+ static float elevEst[2];                             // the elevons, from those pulses through the servo model
+ #if RNN_JOINT
+-static int wantPrev;                                 // the switches' last task + 1 (0 off)
++static int wantPrev;                                 // the switches' last task + 1 (0 off; WANT_RTH)
++static bool rth;                                     // the waypoint task flies home (RNN RTH), not the mission
++#define WANT_RTH 3
+ static float elevF[2];                               // acro: the elevon commands through RNN_MAN_OUT_LPF
+ static float accF[3];                                // the specific force through RNN_MAN_ACC_LPF (the acro observation's)
+ #endif
+@@ -862,10 +950,13 @@
+     int16_t velNED[3];           //   ... velocity (cm/s)
+     uint8_t armed, sw, gpsNew;   // armed; the RNN switch; a new fix
+     uint8_t swAcro;              // the RNN ACRO switch
++    uint8_t swRth, homeSet;      // the RNN RTH switch; home is known
+     float up[3];                 // the AHRS's up (aero body)
+     float sp[3], thr;            // the stick setpoints (deg/s, Betaflight's axes), the throttle stick (0 .. 1)
++    int32_t home[3];             // the hover point over Betaflight's home (set at arming): lat, lon (1e-7 deg), altCm
++                                 // (rnn_rth_alt in it: a recorded step replays the same whatever the FC's setting)
+ } rnnStepIn_t;
+-_Static_assert(sizeof(rnnStepIn_t) == 100, "rnnStepIn_t layout (sim/fc/rnn_selftest.py IN_FMT)");
++_Static_assert(sizeof(rnnStepIn_t) == 112, "rnnStepIn_t layout (sim/fc/rnn_selftest.py IN_FMT)");
+ static rnnStepIn_t in;
+ 
+ // Betaflight's body axes (x nose, y left, z up, after board alignment) -> the
+@@ -1359,13 +1450,13 @@
+ #if RNN_WP
+ // the uploaded MAVLink mission (flightPlanConfig) as the course, in the INS's local frame
+ static bool stServoMidSet;                     // (self-test) servoMid from the stream: rnnPolicyServoUs leaves it
+-static int32_t stCourse[RNN_NWP_MAX][3];       // (self-test) the course, lat lon altCm, instead of the mission
++static int32_t stCourse[RNN_NWP_MISSION][3];       // (self-test) the course, lat lon altCm, instead of the mission
+ static int stCourseN;
+ 
+ static bool courseFromMission(void)
+ {
+     if (stCourseN) {
+-        float wp[RNN_NWP_MAX][3];
++        float wp[RNN_NWP_MISSION][3];
+         for (int i = 0; i < stCourseN; i++) geoToLocal(stCourse[i][0], stCourse[i][1], stCourse[i][2], wp[i]);
+         return rnnPolicySetCourse((const float (*)[3])wp, stCourseN);
+     }
+@@ -1373,9 +1464,9 @@
+     return false;
+ #else
+     const flightPlanConfig_t *fp = flightPlanConfig();
+-    float wp[RNN_NWP_MAX][3];
++    float wp[RNN_NWP_MISSION][3];
+     int n = 0;
+-    for (int i = 0; i < fp->waypointCount && n < RNN_NWP_MAX - 1; i++) {
++    for (int i = 0; i < fp->waypointCount && n < RNN_NWP_MISSION - 1; i++) {
+         const waypoint_t *w = &fp->waypoints[i];
+         if (w->type > WAYPOINT_TYPE_TAKEOFF) continue;          // modifiers carry no position
+         geoToLocal(w->latitude, w->longitude, w->altitude, wp[n++]);
+@@ -1410,7 +1501,7 @@
+ }
+ #endif
+ 
+-#define RNN_ENGAGE_RADIUS 8.0f      // m from the start (waypoint 0)
++#define RNN_ENGAGE_RADIUS 500.0f    // m from the start (waypoint 0): farther, the mission is another field's
+ #define RNN_ABORT_DIST 25.0f        // m from the course
+ 
+ static void handBack(const char *why)
+@@ -1425,6 +1516,25 @@
+     }
+ }
+ 
++#if RNN_JOINT && RNN_INS
++static float rthHome[3];                   // the hover point over home (local), set as it engages
++static bool crsLaps;                       // the course proper has begun: no new way to it
++
++static bool wayAgain(void)
++{
++    if (rth) {
++        rnnPolicySetHome(xEst, rthHome);
++    } else {
++        if (!courseFromMission()) return false;
++        courseFrom(xEst);
++    }
++    gate = 1;
++    started = false;                       // (past any gate it is already beyond, as at the start)
++    status(SEV_INFO, "RNN: new way");
++    return true;
++}
++#endif
++
+ // engage: the reason it can't, or NULL
+ static const char *engageCheck(void)
+ {
+@@ -1442,9 +1552,19 @@
+     if (insPhase != INS_RUN) return "RNN refused: INS not aligned";
+     if (!insSettled) return "RNN refused: INS not settled";
+ #if RNN_WP
++#if RNN_JOINT
++    if (rth) {
++        if (!in.homeSet) return "RNN refused: no home";
++        geoToLocal(in.home[0], in.home[1], in.home[2], rthHome);
++        rthHome[1] = fmaxf(rthHome[1], xEst[1]);     // (already higher: it keeps its height)
++        rnnPolicySetHome(xEst, rthHome);
++        return NULL;
++    }
++#endif
+     if (!courseFromMission()) return "RNN refused: no mission course";
+     const float dx = xEst[0] - crsP[0][0], dy = xEst[1] - crsP[0][1], dz = xEst[2] - crsP[0][2];
+-    if (dx * dx + dy * dy + dz * dz > RNN_ENGAGE_RADIUS * RNN_ENGAGE_RADIUS) return "RNN refused: not at the start";
++    if (dx * dx + dy * dy + dz * dz > RNN_ENGAGE_RADIUS * RNN_ENGAGE_RADIUS) return "RNN refused: start over 500 m away";
++    courseFrom(xEst);
+ #endif
+ #endif
+     return NULL;
+@@ -1460,7 +1580,14 @@
+     insSigmas(&sp, &sy, &sw);
+     if (sp > 3.0f * RNN_SETTLE_POS || sy > 3.0f * RNN_SETTLE_YAW) return "RNN handback: estimate degraded";
+ #if RNN_WP
+-    if (courseDistance(xEst) > RNN_ABORT_DIST) return "RNN handback: off the course";
++    if (courseDistance(xEst) > RNN_ABORT_DIST) {
++#if RNN_JOINT
++        // on the way home or to the first waypoint: a new way from here (it engaged fast, or upset),
++        // the network's state kept
++        if (!crsLaps && wayAgain()) return NULL;
++#endif
++        return "RNN handback: off the course";
++    }
+ #endif
+ #endif
+     return NULL;
+@@ -1469,7 +1596,7 @@
+ // debug_mode = RNN (blackbox; SITL logs it):
+ //   0-2  the INS's position (cm, local: x west, y up, z north) -- in SITL its error against the truth
+ //   3    heading (deg x 10): in SITL the error; during the heading search the AHRS's
+-//   4    state: active + 10 settled + 100 phase (0 waiting, 2 heading search, 3 running)
++//   4    state: active + 10 settled + 100 phase (0 waiting, 2 heading search, 3 running) + 1000 (0 waypoints, 1 acro, 2 home)
+ //   5    off: the heading sigma (deg x 10; searching: the fit's); engaged: the next gate
+ //   6    off: the position sigma (cm; searching: the fit's angle, deg x 10); engaged: |wind| (cm/s)
+ //   7    engaged: the right motor's PWM (x 1000)
+@@ -1477,21 +1604,25 @@
+ static void engagement(void)
+ {
+ #if RNN_JOINT
+-    // the switches as one 3-position switch: RNN ACRO over RNN over off.  A change hands back and
++    // the switches as one: RNN RTH over RNN ACRO over RNN over off.  A change hands back and
+     // engages the new task afresh (a new episode: the network's state zero); a refusal or an automatic
+     // hand-back holds it off until the switch moves
+-    const int want = in.swAcro ? 1 + RNN_TASK_ACRO : (in.sw ? 1 + RNN_TASK_WP : 0);
++    const int want = in.swRth ? WANT_RTH : in.swAcro ? 1 + RNN_TASK_ACRO : (in.sw ? 1 + RNN_TASK_WP : 0);
+     const bool changed = want != wantPrev;
+     wantPrev = want;
+     if (changed) lockout = false;
+     if (active && (changed || !in.armed)) {
+         handBack(NULL);
+     } else if (active && task == RNN_TASK_WP) {
++#if RNN_INS
++        if (!rth && gate >= crsWrap) crsLaps = true;
++#endif
+         const char *why = abortCheck();
+         if (why) handBack(why);
+     }
+     if (!active && changed && want && !lockout) {
+-        task = want - 1;
++        rth = want == WANT_RTH;
++        task = rth ? RNN_TASK_WP : want - 1;
+         const char *why = !in.armed ? "RNN refused: disarmed" : (task == RNN_TASK_WP ? engageCheck() : NULL);
+         if (why) {
+             lockout = true;
+@@ -1503,9 +1634,12 @@
+             rnnPolicyReset(xNow);
+ #endif
+             active = true;
++#if RNN_INS
++            crsLaps = false;
++#endif
+             outReady = false;
+             memcpy(elevF, elevEst, sizeof(elevF));
+-            status(SEV_NOTICE, task == RNN_TASK_ACRO ? "RNN: acro engaged" : "RNN: engaged");
++            status(SEV_NOTICE, task == RNN_TASK_ACRO ? "RNN: acro engaged" : (rth ? "RNN: returning home" : "RNN: engaged"));
+         }
+     }
+ #else
+@@ -1543,7 +1677,7 @@
+     }
+     DEBUG_SET(DEBUG_RNN, 4, (active ? 1 : 0) + (rnnPolicyInsSettled() ? 10 : 0) + 100 * (int)insPhase
+ #if RNN_JOINT
+-              + 1000 * task
++              + 1000 * (rth ? 2 : task)
+ #endif
+               );
+ #else
+@@ -1807,6 +1941,7 @@
+     memset(uOut, 0, sizeof(uOut));
+ #if RNN_JOINT
+     wantPrev = 0;
++    rth = false;
+     task = RNN_TASK_WP;
+     memset(accF, 0, sizeof(accF));
+     memset(elevF, 0, sizeof(elevF));
+@@ -1902,7 +2037,7 @@
+         }
+         if (hdr[0] == 'C') {
+             stCourseN = 0;
+-            for (int i = 0; i + 12 <= hdr[1] && stCourseN < RNN_NWP_MAX - 1; i += 12) {
++            for (int i = 0; i + 12 <= hdr[1] && stCourseN < RNN_NWP_MISSION - 1; i += 12) {
+                 memcpy(stCourse[stCourseN++], buf + i, 12);
+             }
+             continue;
+@@ -1985,6 +2120,11 @@
+     in.armed = ARMING_FLAG(ARMED);
+     in.sw = IS_RC_MODE_ACTIVE(BOXRNN);
+     in.swAcro = IS_RC_MODE_ACTIVE(BOXRNNACRO);
++    in.swRth = IS_RC_MODE_ACTIVE(BOXRNNRTH);
++#ifdef USE_GPS
++    in.homeSet = STATE(GPS_FIX_HOME) ? 1 : 0;
++    in.home[0] = GPS_home_llh.lat; in.home[1] = GPS_home_llh.lon; in.home[2] = GPS_home_llh.altCm + 100 * rnnConfig()->rthAlt;
++#endif
+     // the attitude: Betaflight's IMU (Mahony, imu_dcm_kp) -- the earth's up in its body axes is rMat's
+     // last row
+     const float ub[3] = {rMat.m[2][0], rMat.m[2][1], rMat.m[2][2]};
+diff -ruN a/src/main/flight/rnn_policy.h b/src/main/flight/rnn_policy.h
+--- a/src/main/flight/rnn_policy.h	2026-12-27 10:35:57.975691871 -0800
++++ b/src/main/flight/rnn_policy.h	2026-12-27 10:35:57.976691871 -0800
+@@ -50,9 +50,19 @@
+ // (waypoint builds) the course from waypoints in the local frame (closed onto the first);
+ // false if too few or too many
+ bool rnnPolicySetCourse(const float (*wp)[3], int n);
++// ... from p straight to home, to hover there
++void rnnPolicySetHome(const float p[3], const float home[3]);
+ 
+ #ifndef RNN_HOST_TEST
+ #include "common/time.h"
++#include "pg/pg.h"
++
++#define RNN_RTH_ALT_MIN 5
++#define RNN_RTH_ALT_MAX 100
++typedef struct rnnConfig_s {
++    uint8_t rthAlt;             // m above home (CLI rnn_rth_alt): RNN RTH's way home and hover, unless it engages higher
++} rnnConfig_t;
++PG_DECLARE(rnnConfig_t, rnnConfig);
+ void rnnPolicyUpdate(timeUs_t currentTimeUs);    // the PID loop, after the mixer: a chunk of the step, the motors
+ float rnnPolicyServoUs(uint8_t outputIndex, uint8_t servoNumber, float fallback);
+ bool rnnPolicyActive(void);
+diff -ruN a/src/main/msp/msp_box.c b/src/main/msp/msp_box.c
+--- a/src/main/msp/msp_box.c	2026-12-27 10:35:57.980691871 -0800
++++ b/src/main/msp/msp_box.c	2026-12-27 10:35:57.981691871 -0800
+@@ -110,7 +110,8 @@
+     { .boxId = BOXTAILSITTERANGLE, .boxName = "TAILSITTER ANGLE", .permanentId = 100},
+     { .boxId = BOXINDI, .boxName = "INDI", .permanentId = 101},
+     { .boxId = BOXRNN, .boxName = "RNN", .permanentId = 102},
+-    { .boxId = BOXRNNACRO, .boxName = "RNN ACRO", .permanentId = 103}
++    { .boxId = BOXRNNACRO, .boxName = "RNN ACRO", .permanentId = 103},
++    { .boxId = BOXRNNRTH, .boxName = "RNN RTH", .permanentId = 104}
+ };
+ 
+ // mask of enabled IDs, calculated on startup based on enabled features. boxId_e is used as bit index
+@@ -264,10 +265,13 @@
+     }
+ 
+ #ifdef USE_WING
+-    BME(BOXINDI);
+ #ifdef USE_RNN_POLICY
++    // (RNN RTH in INDI's place: a configurator reads 32 boxes; an `aux ... 101 ...` line still works)
+     BME(BOXRNN);
+     BME(BOXRNNACRO);
++    BME(BOXRNNRTH);
++#else
++    BME(BOXINDI);
+ #endif
+ #endif
+ 
+diff -ruN a/src/main/pg/pg_ids.h b/src/main/pg/pg_ids.h
+--- a/src/main/pg/pg_ids.h	2026-12-27 10:35:57.985691871 -0800
++++ b/src/main/pg/pg_ids.h	2026-12-27 10:35:57.987691871 -0800
+@@ -170,6 +170,7 @@
+ #define PG_LAUNCH_WING_CONFIG       570
+ #define PG_AUTOPILOT_WING           571
+ #define PG_INDI_CONFIG              600  // flight/indi.c: watchdog + takeoff latch (not per profile); off upstream's sequence
++#define PG_RNN_CONFIG               601  // flight/rnn_policy.c: the height of RNN RTH
+ 
+ // TODO TBC
+ #define PG_DISPLAY_PORT_FBOSD_CONFIG 566

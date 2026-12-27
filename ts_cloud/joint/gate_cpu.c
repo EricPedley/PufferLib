@@ -1,6 +1,6 @@
 // The waypoint task on the CPU plant, on one course from a standing hover (the firmware laps' course: ts_cloud/joint/course_lap.f64, 19 points).
 // gcc -O3 -march=native -ffast-math -fno-finite-math-only -w -DTS_DR_FLIGHT -DTS_JOINT -DTS_WIND_OBS -DWP_NOSPEED -DWP_FINE -DTS_DR_SIDESLIP -Iocean/tailsitter ts_cloud/joint/gate_cpu.c -o gate_cpu -lm
-// [DLY=4ms steps] [NOISE=std] [WIPE=steps] [WHERE=1] [SEED=7] gate_cpu POLICY.bin COURSE.f64 N ROUND_INT8 EPISODES W20 DR INS
+// [DLY=4ms steps] [NOISE=std] [WIPE=steps] [WHERE=1] [SEED=7] [GROUND=10 m below the start] [THRUST=x the model's] [EST=1 judged in the INS's frame] gate_cpu POLICY.bin COURSE.f64 N ROUND_INT8 EPISODES W20 DR INS
 // jF3 (or any 2-layer joint checkpoint) flying the acro task on the CPU plant: the rebuild's check
 // against the flight, before any GPU time.   gcc -O3 -march=native [-DTS_DR_FLIGHT] -Iocean/tailsitter
 //   ts_joint_cpu.c -o ts_joint_cpu -lm;  ts_joint_cpu POLICY.bin OUT.f32 [episodes] [dr] [cruise 0/1] [seconds]
@@ -44,6 +44,9 @@ static void net(const float *o, float h[2][H], float *a) {
 
 static void rnd(float *w,int r,int c){ for(int i=0;i<r;i++){ float m=0; for(int k=0;k<c;k++) m=fmaxf(m,fabsf(w[i*c+k])); if(m>0) for(int k=0;k<c;k++) w[i*c+k]=rintf(w[i*c+k]*127/m)*m/127; } }
 // gatecpu POLICY COURSE.f64(n x 3) n round episodes w20 dr ins : the firmware laps' course on the training plant, hover starts
+static int cmpr(const void*a,const void*b){ real x=*(real*)a,y=*(real*)b; return (x>y)-(x<y); }
+static real MV[200000],ML[200000],MT[200000],LO[20000],HL[20000]; static int NM=0,NL=0; static double THR,EY,HY;
+#define PCT(A,N,q) ((N)?A[(int)((q)*((N)-1))]:0)
 int main(int c, char **v) {
     load(v[1]); if (atoi(v[4])) { rnd(&We[0][0],H,NO); rnd(&Wd[0][0],5,H); rnd(&Wl[0][0][0],3*H,H); rnd(&Wl[1][0][0],3*H,H); }
     int n=atoi(v[3]), ne=atoi(v[5]); static WPSet w; double P[WP_MAX][3]; FILE*f=fopen(v[2],"rb"); if(fread(P,24,n,f)!=(size_t)n) return 1; fclose(f);
@@ -54,15 +57,15 @@ int main(int c, char **v) {
     static Tailsitter e; static float ob[256],rw,tm; float act[4]={0};
     e.observations=ob; e.rewards=&rw; e.terminals=&tm; e.actions=act;
     e.substeps=4; e.max_steps=1000000; e.max_pos_err=1e9f; e.dr_scale=atof(v[7]); e.dr_start=1; e.p_start_zero=1;
-    e.w20_max=atof(v[6]); e.wind_model=1; e.wind_pow=1; e.wind_alt=10; e.gust_vref=6; e.noise_cap=1; e.obs_noise=1; e.ground=10;
-    e.ins=atoi(v[8]); e.ins_scale=2; e.wind_est=1; e.rng=atoi(getenv("SEED")?:"7"); ts_init(&e); const TSModel*m=e.m;
-    static float db[16][4]; float nz[4]={0}; int D=atoi(getenv("DLY")?:"0"); float NS=atof(getenv("NOISE")?:"0"); int st=0,sg[WP_MAX]={0}; double sv=0; double Tg=0,Tm=0; int good=0,tot=0,fin=0,dead=0; double sat=0,hd=0,ht=0; 
+    e.w20_max=atof(v[6]); e.wind_model=1; e.wind_pow=1; e.wind_alt=10; e.gust_vref=6; e.noise_cap=1; e.obs_noise=1; e.ground=atof(getenv("GROUND")?:"10");
+    e.ins=atoi(v[8]); e.ins_scale=2; e.wind_est=1; e.rng=atoi(getenv("SEED")?:"7"); ts_init(&e); TSModel*m=(TSModel*)e.m; if(getenv("THRUST")) m->thrust_scale*=atof(getenv("THRUST"));
+    const int ES=getenv("EST")!=0; static float db[16][4]; float nz[4]={0}; int D=atoi(getenv("DLY")?:"0"); float NS=atof(getenv("NOISE")?:"0"); int st=0,sg[WP_MAX]={0}; double sv=0; double Tg=0,Tm=0; int good=0,tot=0,fin=0,dead=0; double sat=0,hd=0,ht=0; 
     for(int ep=0;ep<ne;ep++){
         ts_reset(&e); real*x=e.x; real psi=ts_unif(&e,0,2*TS_PI);
         x[0]=ts_unif(&e,-3,3); x[1]=ts_unif(&e,-1,1); x[2]=ts_unif(&e,-3,3); x[3]=x[4]=x[5]=0; x[10]=x[11]=x[12]=0;
         real q0[4],qy[4]={cos(psi/2),0,sin(psi/2),0}; memcpy(q0,m->trim_x+6,sizeof q0); ts_qmul(qy,q0,x+6);
         memcpy(e.xe,x,sizeof e.xe); if(e.ins) ts_ins_start(&e);
-        float h[2][H]={{0}},prev[4]={0},a[4]={0},o[NO]; int g=1,done=0,cr=0; double tf=0,miss=0; int ng=0; TSMan M={0};
+        float h[2][H]={{0}},prev[4]={0},a[4]={0},o[NO]; int g=1,done=0,cr=0; double tf=0,miss=0; int ng=0; TSMan M={0}; real lo=1e9,hl=1e9;
         const char*wz=getenv("WIPE"); int wp=wz?atoi(wz):0;
         for(int k=0;k<250*26&&!cr;k++){ if(wp&&!done&&k%wp==0) memset(h,0,sizeof h);
             if(k%2==0){ real rt[2]={m->trim_x[15],m->trim_x[16]}; man_obs(&M,x,rt,prev,o);
@@ -73,13 +76,21 @@ int main(int c, char **v) {
             real u[4]; for(int i=0;i<4;i++) u[i]=i<2?ts_clip(m->trim_u[i]+an[i]*45.0,-m->emax,m->emax):ts_clip(m->trim_u[i]+an[i]*0.64,TS_PWM_MIN,1.0);
             real p0[3],pt[3]; for(int i=0;i<3;i++){p0[i]=(e.ins?e.xe:x)[i];pt[i]=x[i];}
             memcpy(e.xprev,x,sizeof e.xprev); ts_physics(&e,u); real p1[3]={x[0],x[1],x[2]}; ts_step_end(&e,a,0,0);
+            if(done) hl=fmin(hl,p1[1]-w.p[n-1][1]); else lo=fmin(lo,p1[1]);
             if(tm>0){cr=1;break;}
-            real er=0,et; 
-            if(done){ real d[3]={p1[0]-w.p[n-1][0],p1[1]-w.p[n-1][1],p1[2]-w.p[n-1][2]}; hd+=sqrt(ts_dot(d,d)); ht++; sat+=.5*((u[2]>.97)+(u[3]>.97)); }
-            else if(wp_crossed(&w,g,p0,e.ins?e.xe:x,&er)){ if(!wp_crossed(&w,g,pt,p1,&et)) et=er; ng++; miss+=et; tot++; good+=et<2; if(g==n-1){done=1;tf=k*.004;} else g=wp_advance(&w,g,e.ins?e.xe:x); }
+            real er=0,et; if(ES&&done) for(int q=0;q<3;q++) p1[q]=e.xe[q];
+
+            if(done){ real d[3]={p1[0]-w.p[n-1][0],p1[1]-w.p[n-1][1],p1[2]-w.p[n-1][2]}; hd+=sqrt(ts_dot(d,d)); ht++; sat+=.5*((u[2]>.97)+(u[3]>.97)); THR+=.5*(u[2]+u[3]); if(!e.ins) ; EY+=e.xe[1]-p1[1]; HY+=p1[1]-w.p[n-1][1]; }
+            else if(wp_crossed(&w,g,p0,e.ins?e.xe:x,&er)){ if(!wp_crossed(&w,g,pt,p1,&et)) et=er; if(ES){ et=er; for(int q=0;q<3;q++){ pt[q]=p0[q]; p1[q]=e.xe[q]; } }
+                { real sd0=wp_side(&w,g,pt),sd1=wp_side(&w,g,p1),f=sd1!=sd0?-sd0/(sd1-sd0):0; f=ts_clip(f,0,1); real cy=pt[1]+f*(p1[1]-pt[1])-w.p[g][1]; if(NM<200000){ MV[NM]=cy; ML[NM]=sqrt(fmax(et*et-cy*cy,0)); MT[NM++]=et; } }
+                ng++; miss+=et; tot++; good+=et<2; if(g==n-1){done=1;tf=k*.004;} else g=wp_advance(&w,g,e.ins?e.xe:x); }
         }
+        if(NL<20000){ LO[NL]=lo; HL[NL++]=done?hl:0; }
         if(done){fin++;Tg+=tf;} if(cr)dead++; if(!done&&!cr){ st++; sg[g]++; sv+=sqrt(ts_dot(x+3,x+3)); } Tm+=miss; 
     }
     if(getenv("WHERE")){ printf("%s stuck %d, end speed %.1f, at gate:",strrchr(v[1],'/')+1,st,sv/(st?st:1)); for(int i=0;i<n;i++) if(sg[i]) printf(" %d:%d",i,sg[i]); printf("\n"); }
     printf("delay %2d ms noise %.2f ",D*4,NS); printf("%-10s rounded %s wind %s dr %s ins %s | finished %3d/%d in %5.1f s | crashed %d | gates/ep %.1f, good %.0f%%, mean miss %.2f | hold: at full %.0f%%, %.1f m\n",strrchr(v[1],'/')+1,v[4],v[6],v[7],v[8],fin,ne,fin?Tg/fin:0,dead,(double)tot/ne,100.0*good/(tot?tot:1),Tm/(tot?tot:1),100*sat/(ht?ht:1),hd/(ht?ht:1));
+    printf("  hold throttle %.3f, height off finish %.2f, estimate minus true height %.2f\n",THR/ht,HY/ht,EY/ht); qsort(MV,NM,sizeof(real),cmpr); qsort(ML,NM,sizeof(real),cmpr); qsort(MT,NM,sizeof(real),cmpr); qsort(LO,NL,sizeof(real),cmpr); qsort(HL,NL,sizeof(real),cmpr);
+    printf("  ground %.1f | miss p50 %.2f p90 %.2f p99 %.2f | vertical p5 %.2f p50 %.2f p95 %.2f | sideways p50 %.2f p90 %.2f | lowest while racing p50 %.1f p10 %.1f p2 %.1f, holding p50 %.1f p10 %.1f p2 %.1f\n",
+        e.ground,PCT(MT,NM,.5),PCT(MT,NM,.9),PCT(MT,NM,.99),PCT(MV,NM,.05),PCT(MV,NM,.5),PCT(MV,NM,.95),PCT(ML,NM,.5),PCT(ML,NM,.9),PCT(LO,NL,.5),PCT(LO,NL,.1),PCT(LO,NL,.02),PCT(HL,NL,.5),PCT(HL,NL,.1),PCT(HL,NL,.02));
 }

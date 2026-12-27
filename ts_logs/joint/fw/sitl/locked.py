@@ -10,6 +10,9 @@ def locked(fn):
             fcntl.flock(f, fcntl.LOCK_EX)
             return fn(*a, **k)
     return g
+if os.environ.get('SITL_WING'):                   # another airframe file, e.g. one with the real plane's thrust
+    from sim.rl.puffer import sitl_rnn as _S
+    _S.WING = os.environ['SITL_WING']
 load_cli.load, load_cli.verify_file = locked(_load), locked(_ver)
 m = sys.argv.pop(1)
 sys.argv[0] = m

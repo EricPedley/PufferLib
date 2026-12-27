@@ -263,6 +263,11 @@ static void ts_sample(Tailsitter *env) {
     env->nde = (int)lround(f * ts_unif(env, 0.0, 0.018) / sim_dt);
     if (env->nde > TS_DELAY_MAX - 1) env->nde = TS_DELAY_MAX - 1;
     d->elevon = ts_logu(env, 1.1, f);
+#ifdef TS_DR_THRUST
+    // the hover throttle: 0.61-0.66 in the 12-24 and 12-25 logs, 0.77 in the firmware's SITL, 0.69 here; at +-5 % the
+    // policies settled up to 1-2 m high or low instead of correcting
+    d->thrust = exp(f * ts_unif(env, log(0.68), log(1.5)));
+#endif
     d->k_roll = 1.0 + f * ts_unif(env, 0.0, 1.2);
     d->k_pitch = 1.0 - f * ts_unif(env, 0.0, 0.7);
     d->n_da = -f * ts_unif(env, 0.0, 0.0000050);

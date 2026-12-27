@@ -257,6 +257,7 @@ struct GateBufs {
     float w_bc;
 #endif
 #endif
+    float bonus_m;      // GATE_BONUS_M's value: the miss at which a gate earns nothing
     int *fin;           // per env: a hover-to-hover course's finish crossed (later crossings earn nothing)
 };
 #define GATE_EP 5
@@ -459,6 +460,14 @@ __device__ static void proc_quat(const real R[3][3], real *q) {
 __device__ static int proc_reset(Env *e, GateBufs b, int i) {
     WPSet *w = &b.cws[i];
     proc_course(e, w);
+#ifdef GATE_GROUND_LOW
+    // the ground ground..ground_max below the course's lowest gate, not below its start
+    {
+        real lo = 0.0f;
+        for (int k = 0; k < w->n; k++) lo = fminf(lo, w->p[k][1]);
+        e->ground_ep -= lo;
+    }
+#endif
     if (w->hold && GATE_HOLD_GROUND_MIN > 0.0f)
         e->ground_ep = ts_unif(e, GATE_HOLD_GROUND_MIN, GATE_HOLD_GROUND_MAX) - w->p[w->n - 1][1];
     real *x = e->x;
@@ -501,6 +510,9 @@ __device__ static int proc_reset(Env *e, GateBufs b, int i) {
         if (bn < 1e-3f) { bz[0] = 1.0f; bz[1] = 0.0f; bz[2] = 0.0f; bn = 1.0f; }
         for (int q = 0; q < 3; q++) belly[q] = bz[q] / bn;
     }
+#ifdef GATE_GROUND_LOW
+    pos[1] = fmaxf(pos[1], 0.75f - e->ground_ep);        // no start under the ground
+#endif
     // body: x nose, y right wing, z belly (plant.h); y = z x x
     const real wing[3] = {belly[1] * nose[2] - belly[2] * nose[1], belly[2] * nose[0] - belly[0] * nose[2],
                           belly[0] * nose[1] - belly[1] * nose[0]};
@@ -648,7 +660,13 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
             q->g = b.gate[i];
             const real *gp = gset(e, b, i)->p[q->g];
             for (int c = 0; c < 3; c++) { q->pe0[c] = gview(e)[c]; q->pt0[c] = e->x[c]; }
-            real dx = e->x[0] - gp[0], dy = e->x[1] - gp[1], dz = e->x[2] - gp[2];
+#ifdef GATE_EST         // the gates, the progress and the hold judged in the policy's own frame (the INS's): the GPS's
+                        // error is not its to correct; the ground stays the true one
+            const real *pv = gview(e);
+#else
+            const real *pv = e->x;
+#endif
+            real dx = pv[0] - gp[0], dy = pv[1] - gp[1], dz = pv[2] - gp[2];
             q->d0 = sqrtf(dx * dx + dy * dy + dz * dz);
             ts_gust_advance(e);
         }
@@ -719,6 +737,14 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
                 terminals[i] = 1.0f;
                 term = crashed = 1;
             }
+#ifdef GATE_EST
+            if (term) d1 = q->d0;
+            else {
+                const real *pv = gview(e);
+                dx = pv[0] - gp[0]; dy = pv[1] - gp[1]; dz = pv[2] - gp[2];
+                d1 = sqrtf(dx * dx + dy * dy + dz * dz);
+            }
+#endif
             float r = e->w_pos * (float)(q->d0 - d1) - e->w_rate * (float)om2 - e->w_da * s->da2;
 #ifdef TS_JOINT
             if (b.w_da_pwm >= 0.0f) r -= (b.w_da_pwm - e->w_da) * q->dm2;
@@ -758,8 +784,12 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
                     }
                 } else if (wp_crossed(w, q->g, q->pe0, gview(e), &err)) {       // the estimate's crossing advances
                     if (w->hold && q->g == w->n - 1) b.fin[i] = 1;
+#ifdef GATE_EST
+                    errt = err;
+#else
                     if (!wp_crossed(w, q->g, q->pt0, pt1, &errt)) errt = err;
-                    r += e->w_alive * fmaxf(1.0f - (float)errt / GATE_BONUS_M, -GATE_MISS_CAP);
+#endif
+                    r += e->w_alive * fmaxf(1.0f - (float)errt / b.bonus_m, -GATE_MISS_CAP);
                     b.gate[i] = wp_advance(w, q->g, gview(e));
                     ep[1] += 1.0f;
                     ep[2] += (float)errt < GATE_GOOD_M ? 1.0f : 0.0f;
@@ -887,6 +917,7 @@ Env* puf_vec_create(int n, Dict* env_kwargs,
         g_gb.crash = dict_get(env_kwargs, "man_crash");
         g_gb.w_da_pwm = dict_get(env_kwargs, "w_da_pwm");
         g_gb.w_dz_pwm = dict_get(env_kwargs, "w_dz_pwm");
+        g_gb.bonus_m = dict_get(env_kwargs, "gate_bonus_m") > 0.0f ? dict_get(env_kwargs, "gate_bonus_m") : GATE_BONUS_M;
 #ifdef TS_BC
         {
             const char *tp = getenv("TS_TEACHER");
