@@ -1303,7 +1303,12 @@ __device__ __forceinline__ float safe_continuous_mean(const precision_t* logits,
     return finite_or_clamp(to_float(logits[idx]), -1.0e6f, 1.0e6f);
 }
 
+// PUF_FIXED_LOGSTD, PUF_FIXED_LOGSTD2: the exploration noise (log std) of the first two actions and of the rest, not
+// learned (the checkpoint's is ignored)
 __device__ __forceinline__ float safe_continuous_logstd(const precision_t* logstd, int idx) {
+#ifdef PUF_FIXED_LOGSTD
+    return idx < 2 ? PUF_FIXED_LOGSTD : PUF_FIXED_LOGSTD2;
+#endif
     return finite_or_clamp(to_float(logstd[idx]), -20.0f, 2.0f);
 }
 
@@ -1600,6 +1605,9 @@ __global__ void ppo_loss_compute(
 #endif
                 a.grad_logstd[nt * a.num_atns + h] =
                     d_new_logp * (diff * diff / var - 1.0f) + d_entropy_term;
+#ifdef PUF_FIXED_LOGSTD
+                a.grad_logstd[nt * a.num_atns + h] = 0.0f;
+#endif
             }
         } else {
 #ifdef PUFFER_NETHACK

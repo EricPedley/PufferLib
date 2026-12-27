@@ -249,6 +249,9 @@ struct GateBufs {
     TSMan *man;
     int ins;            // the waypoints' ins (acro flies without)
     float p_acro, scale, w_du, w_dd, crash;   // [env] man_*
+    float w_dz_pwm;     // the gates' action-rate cost of the motors on the raw outputs, before the tanh: there the
+                        // exploration noise costs the same at any throttle (after it, hardly anything at the limits)
+    float w_da_pwm;     // the gates' action-rate cost of the motors (w_da is then the elevons'); < 0: w_da for both
 #ifdef TS_BC
     float *tw, *th;     // the teacher's weights (encoder, decoder means, layers) and states
     float w_bc;
@@ -326,7 +329,14 @@ __device__ static inline const WPSet *gset(const Env *e, GateBufs b, int i) { re
 // finish, 0-8 m/s horizontally, half nose up (any heading), half nose along the velocity -- station
 // keeping practice (the hold reward's), rare otherwise in 20 s episodes.  GATE_HOME_MIN/MAX: the
 // home's distance out from the loop's first gate (4-6 m until 2026-12-12: too short to brake in).
+#ifndef GATE_P_HOVER
 #define GATE_P_HOVER 0.2f
+#endif
+// GATE_P_DENSE of the ellipses carry 11-18 gates on a smooth loop, 4-12 m apart, as the flown missions (the others'
+// 6-10 are 11-19 m apart): without them a policy slows down on such a course, 14.3 s against 10.1 with every other gate
+#ifndef GATE_P_DENSE
+#define GATE_P_DENSE 0.0f
+#endif
 #ifndef GATE_P_H2H
 #define GATE_P_H2H 0.3f
 #endif
@@ -351,7 +361,7 @@ __device__ static inline const WPSet *gset(const Env *e, GateBufs b, int i) { re
 #endif
 #define GATE_V_MAX 12.0f
 __device__ static void proc_course(Env *e, WPSet *w) {
-    real P[12][3];
+    real P[20][3];
     int K;
     const real sgn = ts_unif(e, 0.0f, 1.0f) < 0.5f ? 1.0f : -1.0f;
     const real th0 = ts_unif(e, 0.0f, 2.0f * TS_PI);
@@ -366,14 +376,16 @@ __device__ static void proc_course(Env *e, WPSet *w) {
             P[i][0] = r * cosf(th); P[i][1] = y; P[i][2] = r * sinf(th);
         }
     } else {
-        K = 6 + (int)(ts_rand(e) % 5u);
+        const int dense = GATE_P_DENSE > 0.0f && ts_unif(e, 0.0f, 1.0f) < GATE_P_DENSE;
+        K = dense ? 11 + (int)(ts_rand(e) % 8u) : 6 + (int)(ts_rand(e) % 5u);
+        const real jr = dense ? 0.04f : 0.15f, jy = dense ? 0.5f : 2.0f;
         const real a = ts_unif(e, 15.0f, 35.0f), bb = ts_unif(e, 6.0f, 15.0f), rot = ts_unif(e, 0.0f, 2.0f * TS_PI);
         const real c = cosf(rot), sr = sinf(rot);
         for (int i = 0; i < K; i++) {
             const real th = th0 + sgn * (i * 2.0f * TS_PI / K + ts_unif(e, -0.2f, 0.2f) * 2.0f * TS_PI / K);
-            const real r = 1.0f + ts_unif(e, -0.15f, 0.15f);
+            const real r = 1.0f + ts_unif(e, -jr, jr);
             const real px = a * r * cosf(th), pz = bb * r * sinf(th);
-            P[i][0] = px * c + pz * sr; P[i][1] = ts_unif(e, -2.0f, 2.0f); P[i][2] = -px * sr + pz * c;
+            P[i][0] = px * c + pz * sr; P[i][1] = ts_unif(e, -jy, jy); P[i][2] = -px * sr + pz * c;
         }
     }
     const real ox = P[0][0], oz = P[0][2];
@@ -390,7 +402,7 @@ __device__ static void proc_course(Env *e, WPSet *w) {
         const real H[3] = {P[0][0] + dh * ux / un, P[0][1], P[0][2] + dh * uz / un};
         const real A[3] = {0.5f * (H[0] + P[0][0]), P[0][1], 0.5f * (H[2] + P[0][2])};
         int n = 0;
-        real Q[16][3];
+        real Q[26][3];
         for (int q = 0; q < 3; q++) { Q[n][q] = H[q]; Q[n + 1][q] = A[q]; }
         n += 2;
         for (int i = 0; i <= K; i++, n++) for (int q = 0; q < 3; q++) Q[n][q] = P[i < K ? i : 0][q];
@@ -508,6 +520,7 @@ __device__ static void gate_start(Env *e, GateBufs b, int i) {
 #ifdef TS_JOINT
     TSMan *mm = &b.man[i];
     for (int k = 0; k < 4; k++) { mm->a1[k] = mm->a2[k] = 0.0f; b.prev[4 * i + k] = 0.0f; }
+    mm->z1[0] = mm->z1[1] = 0.0f;
     for (int k = 0; k < GATE_EP; k++) b.ep[GATE_EP * i + k] = 0.0f;
     mm->acro = ts_unif(e, 0.0f, 1.0f) < b.p_acro;
     e->ins = mm->acro ? 0 : b.ins;
@@ -558,7 +571,7 @@ __global__ void ts_kgate_reset(Env *envs, obs_t *observations, float *rewards, f
     terminals[i] = 0.0f;
 }
 
-struct GateShared { float rew; int done; real pe0[3], pt0[3], d0, om2; int g; };
+struct GateShared { float rew; int done; real pe0[3], pt0[3], d0, om2; int g; float dm2, dpwm; };
 
 __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actions,
         float *rewards, float *terminals, int n, GateBufs b) {
@@ -593,6 +606,22 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
             }
             // (acro in its own scale; the gates' w_da is in the reward below, the second difference here for both)
             q->rew -= mm->acro ? b.scale * (b.w_du * du + b.w_dd * dd) : e->w_da * b.w_dd * dd;
+            if (!mm->acro) {
+                float dz2 = 0.0f;
+                for (int k = 0; k < 2; k++) {
+                    float z = actions[(size_t)i * NUM_ATNS + 2 + k];
+                    z = z == z ? (z < -5.0f ? -5.0f : (z > 5.0f ? 5.0f : z)) : 0.0f;
+                    dz2 += (z - mm->z1[k]) * (z - mm->z1[k]);
+                    mm->z1[k] = z;
+                }
+                if (gset(e, b, i)->hold && b.fin[i]) e->log.h_dz2 += dz2;
+#ifdef PUF_FIXED_LOGSTD2
+                // the noise's own share, 4 sigma^2 a step, off: a constant cost would pay for ending the episode
+                dz2 -= 4.0f * expf(2.0f * PUF_FIXED_LOGSTD2);
+#endif
+                q->rew -= b.w_dz_pwm * dz2;
+                b.ep[GATE_EP * i] -= b.w_dz_pwm * dz2;
+            }
             if (mm->acro) { e->log.a_du += 45.0f * s1; e->log.a_ddu += 45.0f * s2; e->log.a_n += 1.0f; }
         }
 #endif
@@ -606,6 +635,14 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
             if (b.man[i].acro) { man_pilot(e, &b.man[i], m->ctrl_dt); man_input(m->trim_u, m->emax, s->acts, b.man[i].thr, s->u); }
 #endif
             s->da2 = 0.0f; s->a2 = 0.0f;
+#ifdef TS_JOINT
+            q->dm2 = 0.0f; q->dpwm = 0.0f;
+            for (int k = 2; k < 4; k++) {
+                const float d = s->acts[k] - e->prev_action[k];
+                q->dm2 += d * d;
+                q->dpwm += fabsf((float)(s->u[k] - ts_clip(m->trim_u[k] + e->prev_action[k] * GATE_PWM, TS_PWM_MIN, 1.0f)));
+            }
+#endif
             for (int k = 0; k < 4; k++) { float d = s->acts[k] - e->prev_action[k]; s->da2 += d * d; s->a2 += s->acts[k] * s->acts[k]; }
             memcpy(e->xprev, e->x, sizeof(e->xprev));
             q->g = b.gate[i];
@@ -683,6 +720,9 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
                 term = crashed = 1;
             }
             float r = e->w_pos * (float)(q->d0 - d1) - e->w_rate * (float)om2 - e->w_da * s->da2;
+#ifdef TS_JOINT
+            if (b.w_da_pwm >= 0.0f) r -= (b.w_da_pwm - e->w_da) * q->dm2;
+#endif
             float *ep = b.ep + GATE_EP * i;
             Log *l = &e->log;
             ep[4] += e->m->ctrl_dt;
@@ -694,6 +734,15 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
             } else if (!term) {
                 real err = 0.0f, errt = 0.0f;
                 const int held = w->hold && q->g == w->n - 1 && b.fin[i];
+#ifdef TS_JOINT
+                if (held && !b.man[i].acro) {
+                    const float cdt = e->m->ctrl_dt;
+                    l->h_secs += cdt;
+                    l->h_dist += (float)d1 * cdt;
+                    l->h_sat += 0.5f * cdt * ((s->u[2] > 0.97f) + (s->u[3] > 0.97f));
+                    l->h_dpwm += 0.5f * q->dpwm;
+                }
+#endif
                 if (held) {
                     // the finish already crossed: it stays the gate, crossing it again earns nothing;
                     // staying near it does
@@ -836,6 +885,8 @@ Env* puf_vec_create(int n, Dict* env_kwargs,
         g_gb.w_du = dict_get(env_kwargs, "man_w_du");
         g_gb.w_dd = dict_get(env_kwargs, "man_w_dd");
         g_gb.crash = dict_get(env_kwargs, "man_crash");
+        g_gb.w_da_pwm = dict_get(env_kwargs, "w_da_pwm");
+        g_gb.w_dz_pwm = dict_get(env_kwargs, "w_dz_pwm");
 #ifdef TS_BC
         {
             const char *tp = getenv("TS_TEACHER");
@@ -964,6 +1015,12 @@ void puf_log(Log* log, Dict* out) {
         dict_set(out, "acro_crash_min", ac);
         dict_set(out, "acro_el_step", log->a_du / an);
         dict_set(out, "acro_el_chatter", dd);
+        const double hs = log->h_secs > 0 ? log->h_secs : 1.0;
+        dict_set(out, "hold_dist", log->h_dist / hs);
+        dict_set(out, "hold_full", log->h_sat / hs);         // the share of time a motor is at full throttle
+        dict_set(out, "hold_dpwm", log->h_dpwm / hs);        // each motor's summed |dPWM| per s
+        dict_set(out, "hold_dz2", log->h_dz2 / hs);          // the motors' summed squared raw steps per s
+        dict_set(out, "hold_share", log->h_secs / (log->secs > 0 ? log->secs : 1.0));
     }
 #else
     dict_set(out, "perf", score);

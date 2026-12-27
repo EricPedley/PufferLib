@@ -55,6 +55,8 @@ struct Log {
 #ifdef TS_JOINT
     // acro: seconds, summed |rate error| (rad/s x s), crashes, summed elevon |da| and |dda| (deg per decision), decisions
     float a_secs, a_err, a_yaw, a_crashes, a_du, a_ddu, a_n;
+    // holding a finish: seconds, summed distance (m x s), motor-seconds at full throttle, summed motor |dPWM|
+    float h_secs, h_dist, h_sat, h_dpwm, h_dz2;
 #endif
 #endif
     float n;

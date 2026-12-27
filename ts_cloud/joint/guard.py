@@ -2,7 +2,7 @@
 back, writes ts_logs/joint/STATUS.txt, and ends the rental -- only the one whose id is in
 ts_logs/joint/instance -- once the job is done and fetched, or once the account's credit has fallen
 CAP dollars below its start.
-    python3 ts_cloud/joint/guard.py CAP"""
+    python3 ts_cloud/joint/guard.py CAP [RESULTS_FOLDER]"""
 import json
 import os
 import subprocess
@@ -12,6 +12,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 L = os.path.join(ROOT, "ts_logs/joint")
 CAP = float(sys.argv[1])
+RES = sys.argv[2] if len(sys.argv) > 2 else "out"        # the results' folder in ts_logs/joint
 VAST = os.path.expanduser(os.environ.get("VASTAI", "vastai"))
 
 
@@ -84,7 +85,7 @@ def main():
                 ssh = (f"ssh -i {os.path.expanduser('~/.ssh/id_rsa')} -p {port} -o BatchMode=yes -o ConnectTimeout=15 "
                        f"-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile={L}/known_hosts")
                 try:
-                    r = subprocess.run(["rsync", "-az", "-e", ssh, f"root@{host}:/root/out/", L + "/out/"],
+                    r = subprocess.run(["rsync", "-az", "-e", ssh, f"root@{host}:/root/out/", f"{L}/{RES}/"],
                                        capture_output=True, text=True, timeout=400)
                     fetched = r.returncode == 0
                     if not fetched:
@@ -93,10 +94,10 @@ def main():
                     note("rsync timed out")
             with open(L + "/STATUS.txt", "w") as f:
                 f.write(f"{time.strftime('%F %T')}  instance {iid} ({st})  spent ${spent:.2f} of ${CAP:.2f}\n")
-                f.write("\n".join(read(L + "/out/progress.txt").splitlines()[-15:]) + "\n")
+                f.write("\n".join(read(f"{L}/{RES}/progress.txt").splitlines()[-15:]) + "\n")
             if spent >= CAP:
                 end_rental(iid, f"spent {spent:.2f}")
-            elif fetched and os.path.exists(L + "/out/DONE"):
+            elif fetched and os.path.exists(f"{L}/{RES}/DONE"):
                 end_rental(iid, f"job done and fetched, spent {spent:.2f}")
         time.sleep(120)
 

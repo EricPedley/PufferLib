@@ -21,6 +21,7 @@ typedef struct {
     real thr, thr0, thr1;       // throttle stick, 0..1
     real t, seg, ramp, stick;   // time in the segment, its length, the stick's ramp; the pilot's stick scale
     float a1[4], a2[4];         // the last two actions
+    float z1[2];                // the gates: the motors' last raw outputs (before the tanh)
 } TSMan;
 
 // Betaflight's ACTUAL rates: centre 70, max 400 deg/s, no expo

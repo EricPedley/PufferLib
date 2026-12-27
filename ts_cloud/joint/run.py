@@ -61,12 +61,12 @@ def fmt(m):
             f"elev chatter {m['acro_el_chatter']:.2f}")
 
 
-def train(tag, p, init, steps, agents=16384):
+def train(tag, p, init, steps, agents=16384, exe="puffer_joint"):
     """-> the last checkpoint, its log in out/logs."""
     os.makedirs(OUT + "/logs", exist_ok=True); os.makedirs(OUT + "/policies", exist_ok=True)
     ckd = f"{CK}/{tag}"
     log = open(f"/root/{tag}.log", "a")
-    subprocess.run(["./puffer_joint", "train", *COMMON, f"--base.load_model_path={init}", f"--base.checkpoint_dir={ckd}", "--base.eval_episodes=0",
+    subprocess.run(["./" + exe, "train", *COMMON, f"--base.load_model_path={init}", f"--base.checkpoint_dir={ckd}", "--base.eval_episodes=0",
                     f"--vec.total_agents={agents}", f"--train.total_timesteps={steps}", "--base.checkpoint_interval=100",
                     *[f"--{k}={v:.6g}" for k, v in p.items()]], stdout=log, stderr=subprocess.STDOUT)
     log.close()
