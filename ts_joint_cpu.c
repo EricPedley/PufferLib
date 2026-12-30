@@ -46,9 +46,12 @@ int main(int c, char **v) {
     e.observations = ob; e.rewards = &rw; e.terminals = &tm; e.actions = act;
     e.substeps = 4; e.max_steps = 1000000; e.max_pos_err = 1e9f; e.dr_scale = dr; e.dr_start = 1; e.p_start_zero = 1;
     e.w20_max = 3; e.wind_model = 1; e.wind_pow = 1; e.wind_alt = 30; e.gust_vref = 6; e.noise_cap = 1; e.ground = 0;
-    e.rng = 7; ts_init(&e);
+    // SEED=n: every airframe's flight from its own seed, the same for any policy (without it one random stream runs through all of
+    // them, and a flight lost early gives every later one other commands)
+    const char *sd = getenv("SEED"); e.rng = 7; ts_init(&e);
     const TSModel *m = e.m; const real dt = m->ctrl_dt;
     for (int ep = 0; ep < ne; ep++) {
+        if (sd) { uint32_t s = ((uint32_t)atoi(sd) * 1000003u + (uint32_t)ep) * 2654435761u + 0x9E3779B9u; e.rng = s ? s : 1u; for (int i = 0; i < 8; i++) ts_rand(&e); }
         ts_reset(&e);
         TSMan M = {0}; M.acro = 1; man_start(&e, &M);
         if (cruise) {        // near level at 8 m/s, the sticks at rest, a cruise throttle

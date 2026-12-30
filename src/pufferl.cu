@@ -529,6 +529,7 @@ typedef struct PuffeRL {
     Allocator activ_alloc;       // train + primary rollout (shared)
     VecEnv* vec;
     Muon muon;
+    float next_logstd;    // PUF_STD: the noise after this epoch
     ncclComm_t nccl_comm;  // NCCL communicator for multi-GPU
     Hypers hypers;
     bool is_continuous;  // True if all action dimensions are continuous (size==1)
@@ -1484,9 +1485,11 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
     transpose_102<<<grid_size(T * B * mask_c), BLOCK_SIZE, 0, stream>>>(
         rollouts->action_mask.data, src.action_mask.data, T, B, mask_c);
 
+    // PUF_REWARD_CLIP: the reward limit (1: PufferLib's; a crash cost or gate pay above it is cut to it)
+    static const float reward_clip = getenv("PUF_REWARD_CLIP") ? atof(getenv("PUF_REWARD_CLIP")) : 1.0f;
     clamp_precision_kernel<<<grid_size(
         numel(rollouts->rewards.shape)), BLOCK_SIZE, 0, stream>>>(
-        rollouts->rewards.data, -1.0f, 1.0f, numel(rollouts->rewards.shape));
+        rollouts->rewards.data, -reward_clip, reward_clip, numel(rollouts->rewards.shape));
 
     if (hypers->reset_every_horizon || src.initial_states.data == NULL) {
         cudaMemsetAsync(pufferl->train_state.data, 0,
@@ -1507,6 +1510,12 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
     int Tmb = (int)pufferl->train_buf.mb_advantages.shape[1];
     constexpr int ADV_THREADS = 64;
     int adv_grid = (Nmb + ADV_THREADS - 1) / ADV_THREADS;
+#ifdef PUF_GAMMA2_COL      // the second task's discount and GAE lambda (algo.cu puff_advantage)
+    static const float gamma2 = getenv("PUF_G2") ? atof(getenv("PUF_G2")) : PUF_GAMMA2;
+    static const float lambda2 = getenv("PUF_L2") ? atof(getenv("PUF_L2")) : PUF_LAMBDA2;
+#else
+    const float gamma2 = hypers->gamma, lambda2 = hypers->gae_lambda;
+#endif
     Policy* primary = &pufferl->policies[0];
     for (int mb = 0; mb < total_minibatches; ++mb) {
         int dest_off = (mb * mb_segs) % n_rows;
@@ -1536,8 +1545,16 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
             graph.mb_advantages.data, graph.mb_gae_v.data,
             hypers->gamma, hypers->gae_lambda,
             hypers->vtrace_rho_clip, hypers->vtrace_c_clip, Nmb, Tmb,
-            graph.mb_obs.data, obs_size);
+            graph.mb_obs.data, obs_size, gamma2, lambda2);
         graph.mb_returns = graph.mb_gae_v;
+#ifdef PUF_GAMMA2_COL
+        static const bool adv_norm = getenv("PUF_ADV_NORM") && atoi(getenv("PUF_ADV_NORM"));       // each task's advantages normalized
+        if (adv_norm) {
+            adv_stat_zero<<<1, 1, 0, stream>>>();
+            adv_stat_sum<<<grid_size(Nmb * Tmb), BLOCK_SIZE, 0, stream>>>(graph.mb_advantages.data, graph.mb_obs.data, obs_size, Tmb, Nmb * Tmb);
+            adv_stat_apply<<<grid_size(Nmb * Tmb), BLOCK_SIZE, 0, stream>>>(graph.mb_advantages.data, graph.mb_obs.data, obs_size, Tmb, Nmb * Tmb);
+        }
+#endif
 
         ppo_loss_fwd_bwd(dec, p_logstd, graph,
             pufferl->act_sizes, pufferl->losses,
@@ -1585,6 +1602,9 @@ void train_impl(PuffeRL* pufferl, RolloutBuf* src_arg) {
     if (anneal_lr) {
         float lr_min = hypers->min_lr_ratio * hypers->lr;
         float lr = cosine_annealing(hypers->lr, lr_min, current_epoch, total_epochs);
+        // PUF_LR_GEO=1: geometric instead of cosine (these runs stand still at a high rate and improve as it falls)
+        static const bool geo = getenv("PUF_LR_GEO") && atoi(getenv("PUF_LR_GEO"));
+        if (geo) lr = hypers->lr * powf(hypers->min_lr_ratio, fminf(1.0f, (float)current_epoch / total_epochs));
         cudaMemcpy(muon->lr, &lr, sizeof(float), cudaMemcpyHostToDevice);
     }
 
@@ -1602,15 +1622,31 @@ void train_impl(PuffeRL* pufferl, RolloutBuf* src_arg) {
     cudaMemcpyAsync(pufferl->ppo_bufs.ent_coef, &current_ent_coef,
         sizeof(float), cudaMemcpyHostToDevice, train_stream);
 
+    // PUF_STD=FROM:TO -- the exploration noise (std of every action) FROM at the start, TO at the end, geometrically; no
+    // learned std, no entropy bonus to balance against the rewards
+    static const char* std_env = getenv("PUF_STD");
+    DecoderWeights* dw_std = (DecoderWeights*)pufferl->policies[0].weights.decoder;
+    if (std_env && dw_std->continuous) {
+        static float s0, s1;
+        if (s0 == 0.0f) {
+            assert(sscanf(std_env, "%f:%f", &s0, &s1) == 2 && s0 > 0.0f && s1 > 0.0f);
+            int on = 1; cudaMemcpyToSymbol(g_std_schedule, &on, sizeof on);
+        }
+        // (the noise the next rollout and its training share: set once this epoch's training is queued, below)
+        pufferl->next_logstd = logf(s0) + (logf(s1) - logf(s0)) * fminf(1.0f, (float)(current_epoch + 1) / total_epochs);
+    }
+
     int slot = hypers->async ? pufferl->async_ready_slot : 0;
     int total_minibatches = hypers->replay_ratio * batch_size / hypers->minibatch_size;
     bool first = hypers->cudagraphs && pufferl->train_cudagraph[slot] == NULL;
     profile_begin("train_forward_backward", hypers->profile);
     if (first) {
         double t_cap = wall_clock();
-        assert(cudaStreamBeginCapture(
-            train_stream, cudaStreamCaptureModeThreadLocal)
-            == cudaSuccess && "cudaStreamBeginCapture failed");
+        cudaError_t before = cudaGetLastError();     // (a launch that failed earlier shows only here)
+        if (before != cudaSuccess) fprintf(stderr, "CUDA error before the first training: %s\n", cudaGetErrorString(before));
+        cudaError_t cap = cudaStreamBeginCapture(train_stream, cudaStreamCaptureModeThreadLocal);
+        if (cap != cudaSuccess) fprintf(stderr, "cudaStreamBeginCapture: %s\n", cudaGetErrorString(cap));
+        assert(cap == cudaSuccess && "cudaStreamBeginCapture failed");
         train_epoch_gpu(pufferl, src, slot, train_stream);
         cudaGraph_t graph;
         assert(cudaStreamEndCapture(train_stream, &graph)
@@ -1629,6 +1665,16 @@ void train_impl(PuffeRL* pufferl, RolloutBuf* src_arg) {
         train_epoch_gpu(pufferl, src, slot, train_stream);
     }
     profile_end(hypers->profile);
+    if (std_env && dw_std->continuous) {
+        const int n = (int)numel(dw_std->logstd.shape);
+        static const float dz_end = getenv("TS_DZ_END") ? atof(getenv("TS_DZ_END")) : 1.0f, w_dom = getenv("TS_W_DOM") ? atof(getenv("TS_W_DOM")) : 0.0f,
+            gate_floor = getenv("TS_GATE_FLOOR") ? atof(getenv("TS_GATE_FLOOR")) : 0.0f,
+            cost_from = getenv("TS_COST_FROM") ? atof(getenv("TS_COST_FROM")) : 1.0f,
+            w_time = getenv("TS_W_TIME") ? atof(getenv("TS_W_TIME")) : 0.0f;
+        logstd_fill<<<1, 64, 0, train_stream>>>(dw_std->logstd.data, pufferl->next_logstd, n,
+            powf(dz_end, fminf(1.0f, (float)(current_epoch + 1) / (0.6f * total_epochs))), w_dom, gate_floor,
+            powf(cost_from, 1.0f - fminf(1.0f, (float)(current_epoch + 1) / (0.6f * total_epochs))), w_time);
+    }
 
     cudaStreamSynchronize(train_stream);
 
@@ -3223,6 +3269,19 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         int episodes = dict_get(&new_log, "env/n") > 0;
         if (ctx->artifact_owner) {
             puf_dashboard_print(ini, pufferl, &new_log, (int)pufferl->epoch);
+        }
+        // PUF_JSONL=FILE: every log as one JSON line
+        if (ctx->artifact_owner && getenv("PUF_JSONL")) {
+            FILE* jf = fopen(getenv("PUF_JSONL"), "a");
+            if (jf) {
+                fprintf(jf, "{");
+                for (int i = 0, c = 0; i < new_log.size; i++) {
+                    double v = dict_get(&new_log, new_log.items[i].key);
+                    if (isfinite(v)) fprintf(jf, "%s\"%s\": %.7g", c++ ? ", " : "", new_log.items[i].key, v);
+                }
+                fprintf(jf, "}\n");
+                fclose(jf);
+            }
         }
         result.cost = dict_get(&new_log, "uptime");
         result.steps = dict_get(&new_log, "agent_steps");

@@ -567,6 +567,9 @@ static void ts_aero(const TSModel *m, const real vel[3], const real om[3], const
     }
 }
 
+#ifdef TS_AERO_MLP_CPU
+#include "aero_mlp.h"
+#endif
 // --- loads / accel / step (Plant + Perturbed) -----------------------------------------
 
 typedef struct { real T[2], thr[2], Q[2], dQ[2], F[3], M[3], R[3][3], vb[3]; } TSLoads;
@@ -645,7 +648,11 @@ static void ts_accel_post(const TSPlant *p, const real *x, const real mt[2], rea
 static void ts_accel(const TSPlant *p, const real *x, const real mt[2], real a[3], real wd[3], TSLoads *L) {
     real vel[3], el[2];
     ts_accel_pre(p, x, L, vel, el);
+#ifdef TS_AERO_MLP_CPU       // the evaluators' quick version: the fitted network (aero_mlp.h), as in training
+    ts_aero_mlp(p->m, vel, x + 10, el, L->thr, L->F, L->M);
+#else
     ts_aero(p->m, vel, x + 10, el, L->thr, L->F, L->M);
+#endif
     ts_accel_post(p, x, mt, a, wd, L);
 }
 

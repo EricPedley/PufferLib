@@ -17,6 +17,13 @@ typedef float obs_t;
 #else
 #include "aero_warp2.cuh"
 #endif
+// -DTS_AERO_MLP (the gate and joint tasks): the lattice's fitted network, one thread per airframe
+#ifdef TS_AERO_MLP
+#include "aero_mlp.h"
+#define TS_SYNCWARP()
+#else
+#define TS_SYNCWARP() __syncwarp()
+#endif
 
 #ifdef TS_GATE
 // Gate racing, no reference (-DTS_GATE -DTS_WIND_OBS): the waypoint student's observation
@@ -51,7 +58,14 @@ typedef float obs_t;
 // hover-to-hover course's finish is crossed (b.fin), race otherwise
 #define OBS_SIZE (GATE_OFF + WP_OBS_WIND + 2)
 #else
-#define OBS_SIZE (GATE_OFF + WP_OBS_WIND + BC_COLS)
+#ifdef TS_PRIV
+// the simulator's true state after the observation, for the critic alone (algo.cu PUF_PRIV_COL)
+#define PRIV_COLS 40
+static_assert(PUF_PRIV_COL == GATE_OFF + WP_OBS_WIND, "PUF_PRIV_COL: the first of the critic's columns");
+#else
+#define PRIV_COLS 0
+#endif
+#define OBS_SIZE (GATE_OFF + WP_OBS_WIND + BC_COLS + PRIV_COLS)
 #endif
 #define GATE_HOLD 2
 #define GATE_EL 45.0f
@@ -183,12 +197,15 @@ __global__ void ts_kstep(Env* envs, obs_t* observations, const float* actions,
 // one warp per airframe: lane 0 runs the scalar parts (actions, gust, ESC
 // delay, servos, motors, rigid body, reward, reset), all 32 lanes the aero
 struct WarpStep {
+#ifndef TS_AERO_MLP
     WarpAero aero;
+#endif
     TSLoads L;
     real vel[3], om[3], el[2], mt[2], pwmf[2], u[4];
     float acts[TS_ATN], a[TS_ATN], da2, a2;
 };
 
+#ifndef TS_AERO_MLP
 __global__ void ts_kstep_warp(Env* envs, obs_t* observations, const float* actions,
         float* rewards, float* terminals, int n) {
     __shared__ WarpStep sm[TS_WARPS];
@@ -236,6 +253,7 @@ __global__ void ts_kstep_warp(Env* envs, obs_t* observations, const float* actio
         ts_step_end(e, s->a, s->da2, s->a2);
     }
 }
+#endif
 
 #ifdef TS_GATE
 struct GateBufs {
@@ -258,6 +276,11 @@ struct GateBufs {
 #endif
 #endif
     float bonus_m;      // GATE_BONUS_M's value: the miss at which a gate earns nothing
+    float soft_m, soft_p;   // soft_m > 0: the gate term w_alive / (1 + (miss / soft_m)^soft_p), or with soft_p 0 max(1 - miss / soft_m, 0), instead: pays for precision at any distance and never
+                        // charges for a crossing (from random weights, the penalty taught the policy to avoid gates)
+    float soft_end, soft_ramp;
+    float fin_v;            // the fastest start past the finish (m/s): braking into the hover
+    float p_poly, p_dense;  // the training courses: the share of large polygons, and of the ellipses the dense ones
     int *fin;           // per env: a hover-to-hover course's finish crossed (later crossings earn nothing)
 };
 #define GATE_EP 5
@@ -305,6 +328,13 @@ __device__ static inline real gate_leg_dist(const WPSet *w, int g, const real *p
     return sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
 }
 static GateBufs g_gb;
+static __device__ float g_ts_noise2;     // PUF_STD: 4 sigma^2, the exploration noise's own share of a step's dz2 (set by logstd_fill)
+// (set there too, each epoch, from the environment: as fields of GateBufs they made ts_kstep_gate read out of range, not explained)
+static __device__ float g_ts_wdz_mul = 1.0f;     // TS_DZ_END=k: w_dz_pwm grows to k times itself over the first 60 % (flying first, smooth motors after)
+static __device__ float g_ts_cost_mul = 1.0f;    // TS_COST_FROM=k: the gates' crash cost and w_rate grow from k times themselves to the whole over the first 60 % (a beginner that pays in full learns to fly slowly)
+static __device__ float g_ts_w_time;             // TS_W_TIME: what a second of a course not yet finished costs (circling a gate is not free)
+static __device__ float g_ts_gate_floor;         // TS_GATE_FLOOR (<= 0): the least a crossing pays, in w_alive: below 0 a wide miss still pulls inwards
+static __device__ float g_ts_w_dom;              // TS_W_DOM: the gates' vibration cost, per (rad/s)^2 of change of angular velocity in a control step (4 ms)
 
 __device__ static inline const real *gview(const Env *e) { return e->ins ? e->xe : e->x; }
 
@@ -361,12 +391,12 @@ __device__ static inline const WPSet *gset(const Env *e, GateBufs b, int i) { re
 #define GATE_HOME_MAX 6.0f
 #endif
 #define GATE_V_MAX 12.0f
-__device__ static void proc_course(Env *e, WPSet *w) {
+__device__ static void proc_course(Env *e, WPSet *w, GateBufs b) {
     real P[20][3];
     int K;
     const real sgn = ts_unif(e, 0.0f, 1.0f) < 0.5f ? 1.0f : -1.0f;
     const real th0 = ts_unif(e, 0.0f, 2.0f * TS_PI);
-    if (ts_unif(e, 0.0f, 1.0f) < 0.5f) {
+    if (ts_unif(e, 0.0f, 1.0f) < b.p_poly) {
         K = 3 + (int)(ts_rand(e) % 4u);
         const real leg = ts_unif(e, 25.0f, 60.0f), R = leg / (2.0f * sinf(TS_PI / K));
         real y = 0.0f;
@@ -377,7 +407,7 @@ __device__ static void proc_course(Env *e, WPSet *w) {
             P[i][0] = r * cosf(th); P[i][1] = y; P[i][2] = r * sinf(th);
         }
     } else {
-        const int dense = GATE_P_DENSE > 0.0f && ts_unif(e, 0.0f, 1.0f) < GATE_P_DENSE;
+        const int dense = b.p_dense > 0.0f && ts_unif(e, 0.0f, 1.0f) < b.p_dense;
         K = dense ? 11 + (int)(ts_rand(e) % 8u) : 6 + (int)(ts_rand(e) % 5u);
         const real jr = dense ? 0.04f : 0.15f, jy = dense ? 0.5f : 2.0f;
         const real a = ts_unif(e, 15.0f, 35.0f), bb = ts_unif(e, 6.0f, 15.0f), rot = ts_unif(e, 0.0f, 2.0f * TS_PI);
@@ -459,7 +489,7 @@ __device__ static void proc_quat(const real R[3][3], real *q) {
 // after ts_reset (its trim start): this env's course and start; returns the next gate
 __device__ static int proc_reset(Env *e, GateBufs b, int i) {
     WPSet *w = &b.cws[i];
-    proc_course(e, w);
+    proc_course(e, w, b);
 #ifdef GATE_GROUND_LOW
     // the ground ground..ground_max below the course's lowest gate, not below its start
     {
@@ -479,7 +509,7 @@ __device__ static int proc_reset(Env *e, GateBufs b, int i) {
         const real *F = w->p[next];
         pos[0] = F[0] + ts_unif(e, -5.0f, 5.0f); pos[1] = F[1] + ts_unif(e, -2.0f, 2.0f); pos[2] = F[2] + ts_unif(e, -5.0f, 5.0f);
         const real psi = ts_unif(e, 0.0f, 2.0f * TS_PI);
-        v = ts_unif(e, 0.0f, 8.0f);
+        v = ts_unif(e, 0.0f, b.fin_v);
         if (ts_unif(e, 0.0f, 1.0f) < 0.5f) {         // nose up, belly any heading; the velocity along it
             nose[0] = 0.0f; nose[1] = 1.0f; nose[2] = 0.0f;
             belly[0] = cosf(psi); belly[1] = 0.0f; belly[2] = sinf(psi);
@@ -534,7 +564,9 @@ __device__ static void gate_start(Env *e, GateBufs b, int i) {
     for (int k = 0; k < 4; k++) { mm->a1[k] = mm->a2[k] = 0.0f; b.prev[4 * i + k] = 0.0f; }
     mm->z1[0] = mm->z1[1] = 0.0f;
     for (int k = 0; k < GATE_EP; k++) b.ep[GATE_EP * i + k] = 0.0f;
-    mm->acro = ts_unif(e, 0.0f, 1.0f) < b.p_acro;
+    // a fixed share of the airframes, not of the episodes: a beginner's gate episodes end in about a second and acro's
+    // last 20, so drawing the task at each reset gave the gates a tenth of the data
+    mm->acro = (float)((i * 37) % 100) + 0.5f < 100.0f * b.p_acro;
     e->ins = mm->acro ? 0 : b.ins;
     if (mm->acro) {
         e->ground_ep = 1e9f;        // no ground: tracking the sticks, wherever they lead
@@ -553,9 +585,39 @@ __device__ static void gate_start(Env *e, GateBufs b, int i) {
     for (int k = 0; k < GATE_EP; k++) b.ep[GATE_EP * i + k] = 0.0f;
 }
 
+#ifdef TS_PRIV
+__device__ static void gate_priv(const Env *e, GateBufs b, int i, obs_t *o) {
+    const real *x = e->x; const TSPlant *p = &e->plant; const TSMan *mm = &b.man[i];
+    real R[3][3]; ts_qrot(x + 6, R);
+    int j = 0;
+    #define PV(v) do { const float q_ = (float)(v); o[j++] = q_ > 5.0f ? 5.0f : (q_ > -5.0f ? q_ : -5.0f); } while (0)
+    #define PB(a, k) for (int c = 0; c < 3; c++) PV((R[0][c] * (a)[0] + R[1][c] * (a)[1] + R[2][c] * (a)[2]) * (k))      // a world vector in the body
+    const real z[3] = {0.0f, 0.0f, 0.0f}, dp[3] = {x[0] - e->xe[0], x[1] - e->xe[1], x[2] - e->xe[2]}, dv[3] = {x[3] - e->xe[3], x[4] - e->xe[4], x[5] - e->xe[5]};
+    PV(1.0f);
+    PV((float)(e->max_steps - e->tick) / e->max_steps * 2.0f - 1.0f);                  // the time left
+    PV(mm->acro ? 0.0f : (float)b.fin[i]);
+    PV(mm->acro ? 1.0f : tanhf((float)(x[1] + e->ground_ep) / 5.0f));                 // the height above the ground
+    PB(mm->acro ? z : dp, 0.5f); PB(mm->acro ? z : dv, 2.0f); PB(p->wind, 0.2f); PB(x + 3, 0.1f);
+    for (int c = 0; c < 3; c++) PV(x[10 + c] * 0.2f);
+    for (int c = 0; c < 3; c++) PV(R[1][c]);
+    PV(mm->acro ? mm->seg - mm->t : 0.0f);
+    PV(logf((float)(p->thrust_scale / e->m->thrust_scale)) * 3.0f); PV((p->mass / e->m->mass - 1.0f) * 10.0f);
+    PV(logf((float)(p->servo_tau / e->m->servo_tau))); PV(e->nde / 5.0f); PV(e->nd / 3.0f);
+    PV((p->k_roll - 1.0f) * 2.0f); PV((p->k_pitch - 1.0f) * 3.0f); PV((p->k_elev - 1.0f) * 10.0f);
+    PV(p->n_da / 2.5e-6f); PV(p->l_p / 9e-5f); PV(p->m_q / 3e-5f); PV(p->m_al / 1.2e-5f);
+    PV(p->side_k - 1.0f); PV(p->cn_beta / 1.2e-5f); PV(p->cl_beta / 1.5e-4f);
+    #undef PV
+    #undef PB
+    while (j < PRIV_COLS) o[j++] = 0.0f;
+}
+#endif
+
 __device__ static void gate_obs(const Env *e, GateBufs b, int i, obs_t *o) {
     const real rt[2] = {e->m->trim_x[15], e->m->trim_x[16]};
     const real wnd[3] = {e->est.wind[0], e->est.wind[1], e->est.wind[2]};
+#ifdef TS_PRIV
+    gate_priv(e, b, i, o + GATE_OFF + WP_OBS_WIND + BC_COLS);
+#endif
 #ifdef TS_JOINT
     man_obs(&b.man[i], e->x, rt, b.prev + 4 * i, o);
     o += GATE_OFF;
@@ -587,10 +649,17 @@ struct GateShared { float rew; int done; real pe0[3], pt0[3], d0, om2; int g; fl
 
 __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actions,
         float *rewards, float *terminals, int n, GateBufs b) {
+#ifdef TS_AERO_MLP
+    WarpStep sm[1];
+    GateShared gs[1];
+    const int wid = 0, lane = 0;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+#else
     __shared__ WarpStep sm[TS_WARPS];
     __shared__ GateShared gs[TS_WARPS];
     int wid = threadIdx.x / 32, lane = threadIdx.x % 32;
     int i = blockIdx.x * TS_WARPS + wid;
+#endif
     if (i >= n) return;
     Env *e = &envs[i];
     WarpStep *s = &sm[wid];
@@ -630,9 +699,12 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
 #ifdef PUF_FIXED_LOGSTD2
                 // the noise's own share, 4 sigma^2 a step, off: a constant cost would pay for ending the episode
                 dz2 -= 4.0f * expf(2.0f * PUF_FIXED_LOGSTD2);
+#else
+                dz2 -= g_ts_noise2;          // (0 without PUF_STD)
 #endif
-                q->rew -= b.w_dz_pwm * dz2;
-                b.ep[GATE_EP * i] -= b.w_dz_pwm * dz2;
+                const float wdz = b.w_dz_pwm * g_ts_wdz_mul;
+                q->rew -= wdz * dz2;
+                b.ep[GATE_EP * i] -= wdz * dz2;
             }
             if (mm->acro) { e->log.a_du += 45.0f * s1; e->log.a_ddu += 45.0f * s2; e->log.a_n += 1.0f; }
         }
@@ -670,7 +742,7 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
             q->d0 = sqrtf(dx * dx + dy * dy + dz * dz);
             ts_gust_advance(e);
         }
-        __syncwarp();
+        TS_SYNCWARP();
         int nsub = e->substeps;
         real dt = e->m->ctrl_dt / nsub;
         for (int k = 0; k < nsub; k++) {
@@ -689,16 +761,20 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
                 ts_accel_pre(&e->plant, e->x, &s->L, s->vel, s->el);
                 s->om[0] = e->x[10]; s->om[1] = e->x[11]; s->om[2] = e->x[12];
             }
-            __syncwarp();
+            TS_SYNCWARP();
             real F[3], M[3];
+#ifdef TS_AERO_MLP
+            ts_aero_mlp(e->m, s->vel, s->om, s->el, s->L.thr, F, M);
+#else
             ts_aero_warp(e->m, s->vel, s->om, s->el, s->L.thr, F, M, lane, &s->aero);
+#endif
             if (lane == 0) {
                 real a[3], wd[3];
                 for (int c = 0; c < 3; c++) { s->L.F[c] = F[c]; s->L.M[c] = M[c]; }
                 ts_accel_post(&e->plant, e->x, s->mt, a, wd, &s->L);
                 ts_step_post(&e->plant, e->x, s->mt, s->pwmf, &s->L, a, wd, dt);
             }
-            __syncwarp();
+            TS_SYNCWARP();
         }
         if (lane == 0) {
             const WPSet *w = gset(e, b, i);
@@ -707,6 +783,8 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
             real dx = pt1[0] - gp[0], dy = pt1[1] - gp[1], dz = pt1[2] - gp[2];
             real d1 = sqrtf(dx * dx + dy * dy + dz * dz);
             real om2 = e->x[10] * e->x[10] + e->x[11] * e->x[11] + e->x[12] * e->x[12];
+            real dom2 = 0.0f;        // the angular velocity's change over the control step, squared: vibration
+            for (int k = 10; k < 13; k++) dom2 += (e->x[k] - e->xprev[k]) * (e->x[k] - e->xprev[k]);
             const float n0 = e->log.n, c0 = e->log.crash;
 #ifdef TS_JOINT
             if (b.man[i].acro) {
@@ -745,7 +823,8 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
                 d1 = sqrtf(dx * dx + dy * dy + dz * dz);
             }
 #endif
-            float r = e->w_pos * (float)(q->d0 - d1) - e->w_rate * (float)om2 - e->w_da * s->da2;
+            float r = e->w_pos * (float)(q->d0 - d1) - g_ts_cost_mul * e->w_rate * (float)om2 - e->w_da * s->da2;
+            if (!term) r -= g_ts_w_dom * (float)dom2;
 #ifdef TS_JOINT
             if (b.w_da_pwm >= 0.0f) r -= (b.w_da_pwm - e->w_da) * q->dm2;
 #endif
@@ -755,11 +834,12 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
             l->secs += e->m->ctrl_dt;
             l->n += 1e-6f;            // keep this env in the trainer's fold (it skips logs with n = 0); ratios only
             if (crashed) {
-                r = -e->crash_penalty;
+                r = -g_ts_cost_mul * e->crash_penalty;
                 l->crashes += 1.0f;
             } else if (!term) {
                 real err = 0.0f, errt = 0.0f;
                 const int held = w->hold && q->g == w->n - 1 && b.fin[i];
+                if (!held) r -= g_ts_w_time * e->m->ctrl_dt;
 #ifdef TS_JOINT
                 if (held && !b.man[i].acro) {
                     const float cdt = e->m->ctrl_dt;
@@ -789,7 +869,10 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
 #else
                     if (!wp_crossed(w, q->g, q->pt0, pt1, &errt)) errt = err;
 #endif
-                    r += e->w_alive * fmaxf(1.0f - (float)errt / b.bonus_m, -GATE_MISS_CAP);
+                    // the gate's width tightens over training from soft_m to soft_end (soft_ramp control steps per airframe)
+                    const float sm_ = b.soft_end > 0.0f ? b.soft_m * powf(b.soft_end / b.soft_m, fminf(1.0f, (float)e->env_steps / b.soft_ramp)) : b.soft_m;
+                    r += sm_ > 0.0f ? e->w_alive * (b.soft_p > 0.0f ? 1.0f / (1.0f + powf((float)errt / sm_, b.soft_p)) : fmaxf(1.0f - (float)errt / sm_, g_ts_gate_floor))
+                                    : e->w_alive * fmaxf(1.0f - (float)errt / b.bonus_m, -GATE_MISS_CAP);
                     b.gate[i] = wp_advance(w, q->g, gview(e));
                     ep[1] += 1.0f;
                     ep[2] += (float)errt < GATE_GOOD_M ? 1.0f : 0.0f;
@@ -811,7 +894,7 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
             }
 #endif
         }
-        __syncwarp();
+        TS_SYNCWARP();
         if (q->done) break;
     }
     if (lane == 0) {
@@ -918,6 +1001,12 @@ Env* puf_vec_create(int n, Dict* env_kwargs,
         g_gb.w_da_pwm = dict_get(env_kwargs, "w_da_pwm");
         g_gb.w_dz_pwm = dict_get(env_kwargs, "w_dz_pwm");
         g_gb.bonus_m = dict_get(env_kwargs, "gate_bonus_m") > 0.0f ? dict_get(env_kwargs, "gate_bonus_m") : GATE_BONUS_M;
+        g_gb.soft_m = dict_get(env_kwargs, "gate_soft_m");
+        g_gb.soft_p = dict_get(env_kwargs, "gate_soft_p");
+        g_gb.soft_end = dict_get(env_kwargs, "gate_soft_end"); g_gb.soft_ramp = dict_get(env_kwargs, "gate_soft_ramp");
+        g_gb.fin_v = dict_get(env_kwargs, "fin_v");
+        g_gb.p_poly = dict_get(env_kwargs, "p_poly"); g_gb.p_dense = dict_get(env_kwargs, "p_dense");
+        if (g_gb.p_dense < 0.0f) g_gb.p_dense = GATE_P_DENSE;
 #ifdef TS_BC
         {
             const char *tp = getenv("TS_TEACHER");
@@ -985,7 +1074,11 @@ void puf_step(Env*) {
     }
 #ifdef TS_GATE
     if (1) {
+#ifdef TS_AERO_MLP
+        ts_kstep_gate<<<(g_gpu.n + TS_BLOCK - 1) / TS_BLOCK, TS_BLOCK, 0, g_gpu.stream>>>(
+#else
         ts_kstep_gate<<<(g_gpu.n + TS_WARPS - 1) / TS_WARPS, 32 * TS_WARPS, 0, g_gpu.stream>>>(
+#endif
             g_gpu.envs, g_gpu.observations, g_gpu.actions, g_gpu.rewards, g_gpu.terminals, g_gpu.n, g_gb);
 #ifdef TS_BC
         ts_kteacher<<<g_gpu.n, TCH_H, 0, g_gpu.stream>>>(g_gpu.observations, g_gpu.terminals, g_gpu.n, g_gb);
@@ -996,8 +1089,10 @@ void puf_step(Env*) {
         ts_kstep<<<(g_gpu.n + TS_BLOCK - 1) / TS_BLOCK, TS_BLOCK, 0, g_gpu.stream>>>(
             g_gpu.envs, g_gpu.observations, g_gpu.actions, g_gpu.rewards, g_gpu.terminals, g_gpu.n);
     } else {
+#ifndef TS_AERO_MLP
         ts_kstep_warp<<<(g_gpu.n + TS_WARPS - 1) / TS_WARPS, 32 * TS_WARPS, 0, g_gpu.stream>>>(
             g_gpu.envs, g_gpu.observations, g_gpu.actions, g_gpu.rewards, g_gpu.terminals, g_gpu.n);
+#endif
     }
     assert(cudaGetLastError() == cudaSuccess);
     if (g_ts_time) {
@@ -1063,6 +1158,7 @@ void puf_log(Log* log, Dict* out) {
     dict_set(out, "gate_miss_m", log->gates > 0 ? log->gate_miss / log->gates : 0.0);
     dict_set(out, "episode_return", log->episode_return);
     dict_set(out, "crash_of_ended", log->crash);
+    dict_set(out, "episodes", log->n);
     dict_set(out, "dr", log->dr);
     return;
 #endif

@@ -581,6 +581,16 @@ __global__ void bc_zero_cols(precision_t* x, int rows, int cols) {
 }
 #endif
 
+#ifdef PUF_PRIV_COL
+// Asymmetric actor-critic: the observation's columns from PUF_PRIV_COL on are the simulator's true state, for the value alone.
+// The policy's weights on them are zero and their gradients zero (which Muon keeps so); the value gets a second part,
+// a 2 x PUF_CRITIC_H relu network on the whole row (arch_critic_*), dropped with the columns when the policy is exported.
+__global__ void priv_zero_cols(precision_t* x, int rows, int cols) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < rows) for (int c = PUF_PRIV_COL; c < cols; c++) x[(size_t)i * cols + c] = from_float(0.0f);
+}
+#endif
+
 Prec encoder_forward(void* w, void* activations, Prec input, cudaStream_t stream) {
     EncoderWeights* ew = (EncoderWeights*)w;
     EncoderActivations* a = (EncoderActivations*)activations;
@@ -589,6 +599,10 @@ Prec encoder_forward(void* w, void* activations, Prec input, cudaStream_t stream
         puf_copy(&a->saved_input, &input, stream);
 #ifdef PUF_BC_COL
         bc_zero_cols<<<(a->saved_input.shape[0] + 255) / 256, 256, 0, stream>>>(
+            a->saved_input.data, a->saved_input.shape[0], ew->in_dim);
+#endif
+#ifdef PUF_PRIV_COL
+        priv_zero_cols<<<(a->saved_input.shape[0] + 255) / 256, 256, 0, stream>>>(
             a->saved_input.data, a->saved_input.shape[0], ew->in_dim);
 #endif
     }
@@ -609,6 +623,9 @@ void encoder_init_weights(void* w, ulong* seed, cudaStream_t stream) {
         .shape = {ew->out_dim, ew->in_dim},
     };
     puf_kaiming_init(&wt, sqrtf(2.0f), (*seed)++, stream);
+#ifdef PUF_PRIV_COL
+    priv_zero_cols<<<(ew->out_dim + 255) / 256, 256, 0, stream>>>(ew->weight.data, ew->out_dim, ew->in_dim);
+#endif
 }
 
 void encoder_reg_params(void* w, Allocator* alloc) {
@@ -950,13 +967,70 @@ struct Activations {
     void* encoder;
     void* decoder;
     void* network;
+    struct CriticActs* critic;
 };
 
 struct Weights {
     void* encoder;
     void* decoder;
     void* network;
+    struct CriticWeights* critic;
 };
+
+#ifdef PUF_PRIV_COL
+#ifndef PUF_CRITIC_H
+#define PUF_CRITIC_H 128
+#endif
+struct CriticWeights { Prec w1, w2, w3; };
+struct CriticActs { Prec obs, h1, h2, v, g2, g1, d1, d2, d3; };
+__global__ void critic_relu(precision_t* x, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && !(to_float(x[i]) > 0.0f)) x[i] = from_float(0.0f);
+}
+__global__ void critic_mask(precision_t* g, const precision_t* h, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && !(to_float(h[i]) > 0.0f)) g[i] = from_float(0.0f);
+}
+__global__ void critic_add(precision_t* dec, const precision_t* v, int n, int cols) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dec[(size_t)i * cols + cols - 1] = from_float(to_float(dec[(size_t)i * cols + cols - 1]) + to_float(v[i]));
+}
+__global__ void critic_grad(precision_t* out, const float* g, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = from_float(g[i]);
+}
+void critic_reg_params(CriticWeights* c, int in, Allocator* al) {
+    c->w1 = {.shape = {PUF_CRITIC_H, in}}; c->w2 = {.shape = {PUF_CRITIC_H, PUF_CRITIC_H}}; c->w3 = {.shape = {1, PUF_CRITIC_H}};
+    alloc_register(al, &c->w1); alloc_register(al, &c->w2); alloc_register(al, &c->w3);
+}
+void critic_reg_acts(CriticActs* a, int in, Allocator* acts, Allocator* grads, int n) {
+    a->h1 = {.shape = {n, PUF_CRITIC_H}}; a->h2 = {.shape = {n, PUF_CRITIC_H}}; a->v = {.shape = {n, 1}};
+    alloc_register(acts, &a->h1); alloc_register(acts, &a->h2); alloc_register(acts, &a->v);
+    if (!grads) return;
+    a->g1 = {.shape = {n, PUF_CRITIC_H}}; a->g2 = {.shape = {n, PUF_CRITIC_H}};
+    alloc_register(acts, &a->g1); alloc_register(acts, &a->g2);
+    a->d1 = {.shape = {PUF_CRITIC_H, in}}; a->d2 = {.shape = {PUF_CRITIC_H, PUF_CRITIC_H}}; a->d3 = {.shape = {1, PUF_CRITIC_H}};
+    alloc_register(grads, &a->d1); alloc_register(grads, &a->d2); alloc_register(grads, &a->d3);
+}
+// dec: (n, actions + 1), its last column the value
+void critic_forward(CriticWeights* c, CriticActs* a, Prec obs, Prec dec, cudaStream_t stream) {
+    const int n = a->h1.shape[0], m = n * PUF_CRITIC_H;
+    a->obs = obs;
+    puf_mm(&obs, &c->w1, &a->h1, stream); critic_relu<<<grid_size(m), BLOCK_SIZE, 0, stream>>>(a->h1.data, m);
+    puf_mm(&a->h1, &c->w2, &a->h2, stream); critic_relu<<<grid_size(m), BLOCK_SIZE, 0, stream>>>(a->h2.data, m);
+    puf_mm(&a->h2, &c->w3, &a->v, stream);
+    critic_add<<<grid_size(n), BLOCK_SIZE, 0, stream>>>(dec.data, a->v.data, n, dec.shape[ndim(dec.shape) - 1]);
+}
+void critic_backward(CriticWeights* c, CriticActs* a, const float* grad_value, cudaStream_t stream) {
+    const int n = a->h1.shape[0], m = n * PUF_CRITIC_H;
+    critic_grad<<<grid_size(n), BLOCK_SIZE, 0, stream>>>(a->v.data, grad_value, n);
+    puf_mm_tn(&a->v, &a->h2, &a->d3, stream);
+    puf_mm_nn(&a->v, &c->w3, &a->g2, stream); critic_mask<<<grid_size(m), BLOCK_SIZE, 0, stream>>>(a->g2.data, a->h2.data, m);
+    puf_mm_tn(&a->g2, &a->h1, &a->d2, stream);
+    puf_mm_nn(&a->g2, &c->w2, &a->g1, stream); critic_mask<<<grid_size(m), BLOCK_SIZE, 0, stream>>>(a->g1.data, a->h1.data, m);
+    puf_mm_tn(&a->g1, &a->obs, &a->d1, stream);
+}
+#endif
 
 Prec arch_forward(Arch* p, Weights& w, Activations& activations,
         Prec obs, Prec state, cudaStream_t stream) {
@@ -964,7 +1038,11 @@ Prec arch_forward(Arch* p, Weights& w, Activations& activations,
         w.encoder, activations.encoder, obs, stream);
     Prec h = p->network.forward(
         w.network, enc_out, state, activations.network, stream);
-    return p->decoder.forward(w.decoder, activations.decoder, h, stream);
+    Prec dec = p->decoder.forward(w.decoder, activations.decoder, h, stream);
+#ifdef PUF_PRIV_COL
+    critic_forward(w.critic, activations.critic, obs, dec, stream);
+#endif
+    return dec;
 }
 
 void arch_backward(Arch* p, Weights& w,
@@ -977,6 +1055,9 @@ void arch_backward(Arch* p, Weights& w,
     grad_h = p->network.backward(w.network,
         *puf_unsqueeze(&grad_h, 0, B, TT), activations.network, stream);
     p->encoder.backward(w.encoder, activations.encoder, grad_h, stream);
+#ifdef PUF_PRIV_COL
+    critic_backward(w.critic, activations.critic, grad_value.data, stream);
+#endif
     puf_dw_join(stream); // sycn dW GEMMs before muon reads weight grads.
 }
 
@@ -989,6 +1070,9 @@ Activations arch_reg_train(Arch* p, Weights& w,
     p->encoder.reg_train(w.encoder, a.encoder, acts, grads, B_TT);
     p->decoder.reg_train(w.decoder, a.decoder, acts, grads, B_TT);
     p->network.reg_train(w.network, a.network, acts, grads, B_TT);
+#ifdef PUF_PRIV_COL
+    a.critic = (CriticActs*)calloc(1, sizeof(CriticActs)); critic_reg_acts(a.critic, p->encoder.in_dim, acts, grads, B_TT);
+#endif
     return a;
 }
 
@@ -1001,6 +1085,9 @@ Activations arch_reg_rollout(Arch* p, Weights& w,
     p->encoder.reg_rollout(w.encoder, a.encoder, acts, B_inf);
     p->decoder.reg_rollout(w.decoder, a.decoder, acts, B_inf);
     p->network.reg_rollout(w.network, a.network, acts, B_inf);
+#ifdef PUF_PRIV_COL
+    a.critic = (CriticActs*)calloc(1, sizeof(CriticActs)); critic_reg_acts(a.critic, p->encoder.in_dim, acts, NULL, B_inf);
+#endif
     return a;
 }
 
@@ -1009,6 +1096,10 @@ void weights_init(Arch* p, Weights& w,
     p->encoder.init_weights(w.encoder, seed, stream);
     p->decoder.init_weights(w.decoder, seed, stream);
     p->network.init_weights(w.network, seed, stream);
+#ifdef PUF_PRIV_COL
+    puf_kaiming_init(&w.critic->w1, sqrtf(2.0f), (*seed)++, stream); puf_kaiming_init(&w.critic->w2, sqrtf(2.0f), (*seed)++, stream);
+    puf_kaiming_init(&w.critic->w3, 0.1f, (*seed)++, stream);
+#endif
 }
 
 Weights weights_create(Arch* p, Allocator* params) {
@@ -1019,6 +1110,9 @@ Weights weights_create(Arch* p, Allocator* params) {
     p->encoder.reg_params(w.encoder, params);
     p->decoder.reg_params(w.decoder, params);
     p->network.reg_params(w.network, params);
+#ifdef PUF_PRIV_COL
+    w.critic = (CriticWeights*)calloc(1, sizeof(CriticWeights)); critic_reg_params(w.critic, p->encoder.in_dim, params);
+#endif
     return w;
 }
 
@@ -1303,6 +1397,15 @@ __device__ __forceinline__ float safe_continuous_mean(const precision_t* logits,
     return finite_or_clamp(to_float(logits[idx]), -1.0e6f, 1.0e6f);
 }
 
+// PUF_STD=FROM:TO (pufferl.cu): the exploration noise follows a schedule instead of being learned
+static __device__ int g_std_schedule;
+__global__ void logstd_fill(precision_t* p, float v, int n, float dz_mul, float w_dom, float gate_floor, float cost_mul, float w_time) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x) p[i] = from_float(v);
+#ifdef TS_GATE
+    if (blockIdx.x == 0 && threadIdx.x == 0) { g_ts_noise2 = 4.0f * expf(2.0f * v); g_ts_wdz_mul = dz_mul; g_ts_w_dom = w_dom; g_ts_gate_floor = gate_floor; g_ts_cost_mul = cost_mul; g_ts_w_time = w_time; }
+#endif
+}
+
 // PUF_FIXED_LOGSTD, PUF_FIXED_LOGSTD2: the exploration noise (log std) of the first two actions and of the rest, not
 // learned (the checkpoint's is ignored)
 __device__ __forceinline__ float safe_continuous_logstd(const precision_t* logstd, int idx) {
@@ -1527,6 +1630,9 @@ Prec arch_forward_train(Arch* p, Weights& w,
         state, terminals, activations.network, agent_off, stream);
     Prec dec_out = p->decoder.forward(
         w.decoder, activations.decoder, *puf_squeeze(&h, 0), stream);
+#ifdef PUF_PRIV_COL
+    critic_forward(w.critic, activations.critic, x, dec_out, stream);      // (x: squeezed in place above)
+#endif
     Prec dec = *puf_unsqueeze(&dec_out, 0, B, TT);
     cache_imp_and_v<<<grid_size(B * TT), BLOCK_SIZE, 0, stream>>>(
         dec, g.mb_actions.data, g.mb_logprobs.data, g.mb_action_mask.data,
@@ -1605,6 +1711,7 @@ __global__ void ppo_loss_compute(
 #endif
                 a.grad_logstd[nt * a.num_atns + h] =
                     d_new_logp * (diff * diff / var - 1.0f) + d_entropy_term;
+                if (g_std_schedule) a.grad_logstd[nt * a.num_atns + h] = 0.0f;
 #ifdef PUF_FIXED_LOGSTD
                 a.grad_logstd[nt * a.num_atns + h] = 0.0f;
 #endif
@@ -1738,6 +1845,28 @@ void ppo_loss_fwd_bwd(
         losses_acc, bufs.ppo_partials.data, ppo_grid);
 }
 
+#ifdef PUF_GAMMA2_COL
+// The minibatch's advantages to mean 0, std 1, each of the two tasks (by the observation's column) on its own: neither's
+// reward scale matters then, nor the balance between them
+static __device__ double g_adv_stat[6];                  // task x (n, sum, sum of squares)
+__global__ void adv_stat_zero() { for (int k = 0; k < 6; k++) g_adv_stat[k] = 0.0; }
+__global__ void adv_stat_sum(const precision_t* adv, const precision_t* obs, int obs_size, int horizon, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n || i % horizon == horizon - 1) return;    // (a segment's last has none)
+    const int t = to_float(obs[(size_t)i * obs_size + PUF_GAMMA2_COL]) > 0.5f ? 3 : 0;
+    const double a = to_float(adv[i]);
+    atomicAdd(g_adv_stat + t, 1.0); atomicAdd(g_adv_stat + t + 1, a); atomicAdd(g_adv_stat + t + 2, a * a);
+}
+__global__ void adv_stat_apply(precision_t* adv, const precision_t* obs, int obs_size, int horizon, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n || i % horizon == horizon - 1) return;
+    const double* s = g_adv_stat + (to_float(obs[(size_t)i * obs_size + PUF_GAMMA2_COL]) > 0.5f ? 3 : 0);
+    if (s[0] < 2.0) return;
+    const double m = s[1] / s[0], v = s[2] / s[0] - m * m;
+    adv[i] = from_float((float)((to_float(adv[i]) - m) / (sqrt(v > 0.0 ? v : 0.0) + 1e-6)));
+}
+#endif
+
 // Puffer advantage (GAE + V-trace ρ/c clips). One thread per row.
 // 16B segment I/O (H % ADV_VEC_WIDTH == 0). Bench: tests/bench_puff_advantage.cu
 constexpr int ADV_VEC_WIDTH = 16 / (int)sizeof(precision_t);
@@ -1772,7 +1901,7 @@ __global__ void puff_advantage(const precision_t* values,
         const precision_t* importance, precision_t* advantages,
         precision_t* returns,
         float gamma, float lambda, float rho_clip, float c_clip,
-        int num_steps, int horizon, const precision_t* obs, int obs_size) {
+        int num_steps, int horizon, const precision_t* obs, int obs_size, float gamma2, float lambda2) {
     int row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= num_steps) return;
     int off = row * horizon;
@@ -1806,7 +1935,7 @@ __global__ void puff_advantage(const precision_t* values,
             // a second discount where the observation's column is set (the joint's waypoint one-hot);
             // the config's gamma / lambda elsewhere
             const bool g2 = to_float(obs[((size_t)(off + seg * ADV_VEC_WIDTH + i)) * obs_size + PUF_GAMMA2_COL]) > 0.5f;
-            const float gamma_i = g2 ? (float)PUF_GAMMA2 : gamma, lambda_i = g2 ? (float)PUF_LAMBDA2 : lambda;
+            const float gamma_i = g2 ? gamma2 : gamma, lambda_i = g2 ? lambda2 : lambda;
 #else
             const float gamma_i = gamma, lambda_i = lambda;
 #endif

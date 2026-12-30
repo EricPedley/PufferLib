@@ -60,12 +60,13 @@ int main(int c, char **v) {
     e.w20_max=atof(v[6]); e.wind_model=1; e.wind_pow=1; e.wind_alt=10; e.gust_vref=6; e.noise_cap=1; e.obs_noise=1; e.ground=atof(getenv("GROUND")?:"10");
     e.ins=atoi(v[8]); e.ins_scale=2; e.wind_est=1; e.rng=atoi(getenv("SEED")?:"7"); ts_init(&e); TSModel*m=(TSModel*)e.m; if(getenv("THRUST")) m->thrust_scale*=atof(getenv("THRUST"));
     const int ES=getenv("EST")!=0; static float db[16][4]; float nz[4]={0}; int D=atoi(getenv("DLY")?:"0"); float NS=atof(getenv("NOISE")?:"0"); int st=0,sg[WP_MAX]={0}; double sv=0; double Tg=0,Tm=0; int good=0,tot=0,fin=0,dead=0; double sat=0,hd=0,ht=0; 
+    FILE*TR=getenv("TRAJ")?fopen(getenv("TRAJ"),"w"):0;       // 50 Hz: episode t, x y z (y up), v, quaternion, rates, elevons L R (deg), pwm R L, gate, done, crashed
     for(int ep=0;ep<ne;ep++){
         ts_reset(&e); real*x=e.x; real psi=ts_unif(&e,0,2*TS_PI);
         x[0]=ts_unif(&e,-3,3); x[1]=ts_unif(&e,-1,1); x[2]=ts_unif(&e,-3,3); x[3]=x[4]=x[5]=0; x[10]=x[11]=x[12]=0;
         real q0[4],qy[4]={cos(psi/2),0,sin(psi/2),0}; memcpy(q0,m->trim_x+6,sizeof q0); ts_qmul(qy,q0,x+6);
         memcpy(e.xe,x,sizeof e.xe); if(e.ins) ts_ins_start(&e);
-        float h[2][H]={{0}},prev[4]={0},a[4]={0},o[NO]; int g=1,done=0,cr=0; double tf=0,miss=0; int ng=0; TSMan M={0}; real lo=1e9,hl=1e9;
+        float h[2][H]={{0}},prev[4]={0},a[4]={0},o[NO]; int g=1,done=0,cr=0; double tf=0,miss=0; int ng=0; TSMan M={0}; real lo=1e9,hl=1e9; real LE[8]={0},WE[2]={0};
         const char*wz=getenv("WIPE"); int wp=wz?atoi(wz):0;
         for(int k=0;k<250*26&&!cr;k++){ if(wp&&!done&&k%wp==0) memset(h,0,sizeof h);
             if(k%2==0){ real rt[2]={m->trim_x[15],m->trim_x[16]}; man_obs(&M,x,rt,prev,o);
@@ -75,8 +76,11 @@ int main(int c, char **v) {
             float an[4]; if(k%2==0) for(int i=0;i<4;i++) nz[i]=NS*ts_normal(&e); for(int i=0;i<4;i++) an[i]=ts_clip(ad[i]+nz[i],-1,1);
             real u[4]; for(int i=0;i<4;i++) u[i]=i<2?ts_clip(m->trim_u[i]+an[i]*45.0,-m->emax,m->emax):ts_clip(m->trim_u[i]+an[i]*0.64,TS_PWM_MIN,1.0);
             real p0[3],pt[3]; for(int i=0;i<3;i++){p0[i]=(e.ins?e.xe:x)[i];pt[i]=x[i];}
+            if(e.ins){ real Ra[3][3],Rb[3][3],c=0; ts_qrot(x+6,Ra); ts_qrot(e.xe+6,Rb); for(int q=0;q<3;q++) c+=Ra[1][q]*Rb[1][q];     // the angle between the true and the estimated up, in the body
+                for(int q=0;q<6;q++) LE[q]=e.xe[q]-x[q]; LE[6]=acos(ts_clip(c,-1,1))*57.29578; LE[7]=sqrt(ts_dot(x+3,x+3)); if(fabs(LE[1])>fabs(WE[0])) WE[0]=LE[1]; if(LE[6]>WE[1]) WE[1]=LE[6]; }
             memcpy(e.xprev,x,sizeof e.xprev); ts_physics(&e,u); real p1[3]={x[0],x[1],x[2]}; ts_step_end(&e,a,0,0);
             if(done) hl=fmin(hl,p1[1]-w.p[n-1][1]); else lo=fmin(lo,p1[1]);
+            if(TR&&k%5==0) fprintf(TR,"%d %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.4f %.4f %.4f %.4f %.2f %.2f %.2f %.1f %.1f %.3f %.3f %d %d %d\n",ep,k*.004,p1[0],p1[1],p1[2],x[3],x[4],x[5],x[6],x[7],x[8],x[9],x[10],x[11],x[12],u[0],u[1],u[2],u[3],g,done,tm>0);
             if(tm>0){cr=1;break;}
             real er=0,et; if(ES&&done) for(int q=0;q<3;q++) p1[q]=e.xe[q];
 
@@ -85,6 +89,11 @@ int main(int c, char **v) {
                 { real sd0=wp_side(&w,g,pt),sd1=wp_side(&w,g,p1),f=sd1!=sd0?-sd0/(sd1-sd0):0; f=ts_clip(f,0,1); real cy=pt[1]+f*(p1[1]-pt[1])-w.p[g][1]; if(NM<200000){ MV[NM]=cy; ML[NM]=sqrt(fmax(et*et-cy*cy,0)); MT[NM++]=et; } }
                 ng++; miss+=et; tot++; good+=et<2; if(g==n-1){done=1;tf=k*.004;} else g=wp_advance(&w,g,e.ins?e.xe:x); }
         }
+        if(getenv("PER")){       // a line per lap: thrust / weight standing at full throttle, the drawn airframe, the outcome
+            real xs[TS_NX],uf[4]={0,0,1,1},th=0; memcpy(xs,m->trim_x,sizeof xs); TSPlant pl=e.plant; for(int q=0;q<3;q++) pl.wind[q]=pl.f_ext[q]=pl.m_ext[q]=0;
+            for(int q=0;q<400;q++){ real k0[13]; memcpy(k0,m->trim_x,sizeof k0); ts_step(&pl,xs,uf,.001); memcpy(xs,k0,sizeof k0); }
+            { TSLoads Ls; real vv[3],ee[2]; ts_accel_pre(&pl,xs,&Ls,vv,ee); th=Ls.thr[0]+Ls.thr[1]; }
+            printf("LAP %d done %d crashed %d gate %d t %.2f tw %.3f servo %.3f delay %d kroll %.2f kpitch %.2f kelev %.2f mass %.3f w20 %.2f gates %d miss %.3f | est-true pos %.2f %.2f %.2f vel %.2f %.2f %.2f tilt %.1f deg | worst height err %.2f tilt %.1f | speed %.1f\n",ep,done,cr,g,done?tf:0,th/(pl.mass*TS_G),pl.servo_tau,e.nde,pl.k_roll,pl.k_pitch,pl.k_elev,pl.mass,e.w20,ng,ng?miss/ng:0,LE[0],LE[1],LE[2],LE[3],LE[4],LE[5],LE[6],WE[0],WE[1],LE[7]); }
         if(NL<20000){ LO[NL]=lo; HL[NL++]=done?hl:0; }
         if(done){fin++;Tg+=tf;} if(cr)dead++; if(!done&&!cr){ st++; sg[g]++; sv+=sqrt(ts_dot(x+3,x+3)); } Tm+=miss; 
     }
