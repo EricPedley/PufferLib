@@ -1,5 +1,5 @@
-"""card.py ROOT[=RUN]...: every firmware score of a policy beside fm4's (root sfm4), on the flights flown by both: laps in calm GPS (sn*)
-and with its drift (sd*), acro (m-s*).  '+' better than fm4, '-' not.   Fly them with fw/low.sh ROOT sn|sd and fw/sitl/run1.sh (acro)."""
+"""card.py ROOT[=RUN]...: every firmware score of a policy beside fm4's (root sfm4), on the flights flown by both: laps in calm GPS (sl*)
+and with its drift (se*), the hover from 4 to 12 s after the arrival, acro (m-s*).  '+' better than fm4, '-' not.   Fly them with STAY=20 fw/low.sh ROOT sl|se and fw/sitl/run1.sh (acro)."""
 import glob, os, re, sys, numpy as np
 J = os.path.expanduser('~/code/PufferLib5/ts_logs/joint/fw/sitl/')
 
@@ -14,8 +14,10 @@ def lap(f):
         if len(m) > 5 and (best is None or np.median(m) < np.median(best[1])): best = (o, m)
     o, m = best or (0, []); e = np.flatnonzero((g >= N - 1 + o) & (D < 1.5) & (np.arange(len(g)) > k0 + 50)); r = dict(miss=m, ground=float(P[:, 1].min() < .3), there=float(len(e) > 0), full=float(g.max() >= N - 1 + o))
     if len(e):
-        e = e[0]; h = slice(min(e + 100, len(P) - 60), None); mo = np.c_[d['m0'], d['m1']][on]
-        r.update(t=t[e], hold=np.median(D[h]), hover=np.abs(np.diff(mo[h], axis=0)).sum(0).mean() / np.ptp(t[h]), race=np.abs(np.diff(mo[:e], axis=0)).sum(0).mean() / np.ptp(t[:e]), wr=np.sqrt((w[:e] ** 2).sum(1).mean()), wh=np.sqrt((w[h] ** 2).sum(1).mean()))
+        e = e[0]; h = np.flatnonzero((t >= t[e] + 4) & (t < t[e] + 12)); r.update(t=t[e])
+        if len(h) < 2 or np.ptp(t[h]) < 5: return r             # (not flown for long enough after it)
+        mo = np.c_[d['m0'], d['m1']][on]
+        r.update(hold=np.median(D[h]), hover=np.abs(np.diff(mo[h], axis=0)).sum(0).mean() / np.ptp(t[h]), race=np.abs(np.diff(mo[:e], axis=0)).sum(0).mean() / np.ptp(t[:e]), wr=np.sqrt((w[:e] ** 2).sum(1).mean()), wh=np.sqrt((w[h] ** 2).sum(1).mean()))
     return r
 
 
@@ -36,7 +38,7 @@ def acro(r):
 
 
 R = ['sfm4'] + sys.argv[1:]
-for tag, name in (('sn', 'calm GPS'), ('sd', 'GPS drift')):
+for tag, name in (('sl', 'calm GPS'), ('se', 'GPS drift')):
     X = {r: laps(tag, r) for r in R}; S = sorted(set.intersection(*[set(X[r]) for r in R]))
     if not S: continue
     q = lambda r, k, f: f([X[r][s][k] for s in S if k in X[r][s]]); M = lambda r: np.concatenate([X[r][s]['miss'] for s in S])

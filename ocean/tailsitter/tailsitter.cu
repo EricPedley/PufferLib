@@ -337,6 +337,9 @@ static __device__ float g_ts_gate_floor;         // TS_GATE_FLOOR (<= 0): the le
 static __device__ float g_ts_man_rp = 1.0f;      // TS_MAN_RP: acro's roll and pitch weigh this many times what they did (yaw, 5 to their 1, was accurate already)
 static __device__ float g_ts_man_ys = 0.5f;      // TS_MAN_YS: the yaw error (rad/s) at which its pay is down to 1/e: smaller, more precise
 static __device__ float g_ts_hold = 1.0f;        // TS_HOLD: the pay of holding the finish, times this
+static __device__ float g_ts_man_yw = 5.0f;      // TS_MAN_YW: the yaw's weight in the manual reward
+static __device__ float g_ts_man_yl = 0.2f;      // TS_MAN_YL: what a rad/s of yaw error costs beside it
+static __device__ float g_ts_hold_om = 0.0f;     // TS_HOLD_OM: how much a rad/s of turning takes off the hold's pay
 static __device__ float g_ts_hold_sharp = 0.5f;  // TS_HOLD_SHARP: ... and the distance (m) at which it is half
 static __device__ float g_ts_hold_dz = 1.0f;     // TS_HOLD_DZ: the motors' action-rate cost while holding, times this
 static __device__ float g_ts_w_dom;              // TS_W_DOM: the gates' vibration cost, per (rad/s)^2 of change of angular velocity in a control step (4 ms)
@@ -797,7 +800,7 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
                 Log *l = &e->log;
                 const float cdt = e->m->ctrl_dt;
                 real err, yaw = fabsf(e->x[12] - mm->sp[2]);
-                float r = b.scale * man_reward(mm, e->x, g_ts_man_rp, g_ts_man_ys, &err);
+                float r = b.scale * man_reward(mm, e->x, g_ts_man_rp, g_ts_man_yw, g_ts_man_ys, g_ts_man_yl, &err);
                 man_sense(e, mm, e->xprev + 3, cdt);
                 ts_step_end(e, s->acts, s->da2, s->a2);
                 const int term = terminals[i] > 0.0f, crashed = term && l->n > n0 && l->crash > c0;
@@ -860,7 +863,7 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
                     if (GATE_HOLD_SHARP > 0.0f) {
                         const float sp = sqrtf((float)(e->x[3] * e->x[3] + e->x[4] * e->x[4] + e->x[5] * e->x[5]));
                         r += g_ts_hold * e->w_alive * GATE_HOLD_RATE * e->m->ctrl_dt
-                           / (1.0f + (float)d1 / g_ts_hold_sharp + 0.5f * sp + GATE_HOLD_OM * sqrtf((float)om2));
+                           / (1.0f + (float)d1 / g_ts_hold_sharp + 0.5f * sp + g_ts_hold_om * sqrtf((float)om2));
                     } else
                         r += e->w_alive * GATE_HOLD_RATE * e->m->ctrl_dt * fmaxf(0.0f, 1.0f - (float)d1 / GATE_HOLD_M);
                     if (GATE_HOLD_V > 0.0f) {

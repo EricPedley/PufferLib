@@ -136,15 +136,15 @@ static void man_input(const real *trim_u, real emax, const float *a, real thr, r
 }
 
 // the acro reward of a control step (before its scale): each axis exp(-|e| / s) less a linear term, yaw
-// weighted up, roll and pitch rp times theirs, ys yaw's s; a cap on body rates beyond any command and on airspeed (docs 5m-2, 5m-3)
-static real man_reward(const TSMan *m, const real *x, real rp, real ys, real *err) {
-    const real w[3] = {rp, rp, 5.0}, s[3] = {1.0, 1.0, ys};
+// weighted up, roll and pitch rp times theirs, ys and yl yaw's s and line; a cap on body rates beyond any command and on airspeed (docs 5m-2, 5m-3)
+static real man_reward(const TSMan *m, const real *x, real rp, real yw, real ys, real yl, real *err) {
+    const real w[3] = {rp, rp, yw}, s[3] = {1.0, 1.0, ys}, l[3] = {0.2, 0.2, yl};
     real r = 0.0;
     *err = 0.0;
     for (int i = 0; i < 3; i++) {
         const real e = fabs(x[10 + i] - m->sp[i]);
         *err += e / 3.0;
-        r += w[i] / 7.0 * (exp(-e / s[i]) - 0.2 * e);
+        r += w[i] / 7.0 * (exp(-e / s[i]) - l[i] * e);
     }
     const real om = sqrt(ts_dot(x + 10, x + 10)), V = sqrt(ts_dot(x + 3, x + 3));
     if (om > 10.0) r -= 0.3 * (om - 10.0);
