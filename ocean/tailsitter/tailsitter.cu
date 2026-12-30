@@ -334,6 +334,11 @@ static __device__ float g_ts_wdz_mul = 1.0f;     // TS_DZ_END=k: w_dz_pwm grows 
 static __device__ float g_ts_cost_mul = 1.0f;    // TS_COST_FROM=k: the gates' crash cost and w_rate grow from k times themselves to the whole over the first 60 % (a beginner that pays in full learns to fly slowly)
 static __device__ float g_ts_w_time;             // TS_W_TIME: what a second of a course not yet finished costs (circling a gate is not free)
 static __device__ float g_ts_gate_floor;         // TS_GATE_FLOOR (<= 0): the least a crossing pays, in w_alive: below 0 a wide miss still pulls inwards
+static __device__ float g_ts_man_rp = 1.0f;      // TS_MAN_RP: acro's roll and pitch weigh this many times what they did (yaw, 5 to their 1, was accurate already)
+static __device__ float g_ts_man_ys = 0.5f;      // TS_MAN_YS: the yaw error (rad/s) at which its pay is down to 1/e: smaller, more precise
+static __device__ float g_ts_hold = 1.0f;        // TS_HOLD: the pay of holding the finish, times this
+static __device__ float g_ts_hold_sharp = 0.5f;  // TS_HOLD_SHARP: ... and the distance (m) at which it is half
+static __device__ float g_ts_hold_dz = 1.0f;     // TS_HOLD_DZ: the motors' action-rate cost while holding, times this
 static __device__ float g_ts_w_dom;              // TS_W_DOM: the gates' vibration cost, per (rad/s)^2 of change of angular velocity in a control step (4 ms)
 
 __device__ static inline const real *gview(const Env *e) { return e->ins ? e->xe : e->x; }
@@ -702,7 +707,7 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
 #else
                 dz2 -= g_ts_noise2;          // (0 without PUF_STD)
 #endif
-                const float wdz = b.w_dz_pwm * g_ts_wdz_mul;
+                const float wdz = b.w_dz_pwm * g_ts_wdz_mul * (gset(e, b, i)->hold && b.fin[i] ? g_ts_hold_dz : 1.0f);
                 q->rew -= wdz * dz2;
                 b.ep[GATE_EP * i] -= wdz * dz2;
             }
@@ -792,7 +797,7 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
                 Log *l = &e->log;
                 const float cdt = e->m->ctrl_dt;
                 real err, yaw = fabsf(e->x[12] - mm->sp[2]);
-                float r = b.scale * man_reward(mm, e->x, &err);
+                float r = b.scale * man_reward(mm, e->x, g_ts_man_rp, g_ts_man_ys, &err);
                 man_sense(e, mm, e->xprev + 3, cdt);
                 ts_step_end(e, s->acts, s->da2, s->a2);
                 const int term = terminals[i] > 0.0f, crashed = term && l->n > n0 && l->crash > c0;
@@ -854,8 +859,8 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
                     // staying near it does
                     if (GATE_HOLD_SHARP > 0.0f) {
                         const float sp = sqrtf((float)(e->x[3] * e->x[3] + e->x[4] * e->x[4] + e->x[5] * e->x[5]));
-                        r += e->w_alive * GATE_HOLD_RATE * e->m->ctrl_dt
-                           / (1.0f + (float)d1 / GATE_HOLD_SHARP + 0.5f * sp + GATE_HOLD_OM * sqrtf((float)om2));
+                        r += g_ts_hold * e->w_alive * GATE_HOLD_RATE * e->m->ctrl_dt
+                           / (1.0f + (float)d1 / g_ts_hold_sharp + 0.5f * sp + GATE_HOLD_OM * sqrtf((float)om2));
                     } else
                         r += e->w_alive * GATE_HOLD_RATE * e->m->ctrl_dt * fmaxf(0.0f, 1.0f - (float)d1 / GATE_HOLD_M);
                     if (GATE_HOLD_V > 0.0f) {

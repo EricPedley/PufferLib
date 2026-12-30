@@ -1670,10 +1670,16 @@ void train_impl(PuffeRL* pufferl, RolloutBuf* src_arg) {
         static const float dz_end = getenv("TS_DZ_END") ? atof(getenv("TS_DZ_END")) : 1.0f, w_dom = getenv("TS_W_DOM") ? atof(getenv("TS_W_DOM")) : 0.0f,
             gate_floor = getenv("TS_GATE_FLOOR") ? atof(getenv("TS_GATE_FLOOR")) : 0.0f,
             cost_from = getenv("TS_COST_FROM") ? atof(getenv("TS_COST_FROM")) : 1.0f,
-            w_time = getenv("TS_W_TIME") ? atof(getenv("TS_W_TIME")) : 0.0f;
+            w_time = getenv("TS_W_TIME") ? atof(getenv("TS_W_TIME")) : 0.0f,
+            man_rp = getenv("TS_MAN_RP") ? atof(getenv("TS_MAN_RP")) : 1.0f, hold = getenv("TS_HOLD") ? atof(getenv("TS_HOLD")) : 1.0f,
+            hold_dz = getenv("TS_HOLD_DZ") ? atof(getenv("TS_HOLD_DZ")) : 1.0f, tv = getenv("PUF_TV") ? atof(getenv("PUF_TV")) : 0.0f,
+            man_ys = getenv("TS_MAN_YS") ? atof(getenv("TS_MAN_YS")) : 0.5f,
+            tv_el = getenv("PUF_TV_EL") ? atof(getenv("PUF_TV_EL")) : 0.0f, hold_sharp = getenv("TS_HOLD_SHARP") ? atof(getenv("TS_HOLD_SHARP")) : 0.5f;
+        const float tv_mul = powf(0.05f, 1.0f - fminf(1.0f, (float)(current_epoch + 1) / (0.6f * total_epochs)));
         logstd_fill<<<1, 64, 0, train_stream>>>(dw_std->logstd.data, pufferl->next_logstd, n,
             powf(dz_end, fminf(1.0f, (float)(current_epoch + 1) / (0.6f * total_epochs))), w_dom, gate_floor,
-            powf(cost_from, 1.0f - fminf(1.0f, (float)(current_epoch + 1) / (0.6f * total_epochs))), w_time);
+            powf(cost_from, 1.0f - fminf(1.0f, (float)(current_epoch + 1) / (0.6f * total_epochs))), w_time, man_rp, hold, hold_dz,
+            tv * tv_mul, man_ys, tv_el * tv_mul, hold_sharp);
     }
 
     cudaStreamSynchronize(train_stream);

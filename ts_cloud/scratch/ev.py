@@ -20,13 +20,13 @@ def ev(ck, traj=None, laps=480, per=20, seed0=101, exe=X):
         assert len(L) == per, o[-300:]
         return L, [float(x) for x in a.groups() + b.groups()]
 
-    def acro(_):
-        f = tempfile.mktemp(); subprocess.run(["nice", "-n", "15", B + ("/jc_fit" if exe == "gate_fit" else "/jc"), ck, f, "48", "1", "0", "10"], check=True)
+    def acro(s):          # (each flight from its own seed: the same airframes and commands for any policy)
+        f = tempfile.mktemp(); subprocess.run(["nice", "-n", "15", B + ("/jc_fit" if exe == "gate_fit" else "/jc"), ck, f, "48", "1", "0", "10"], check=True, env={**os.environ, "SEED": str(s)})
         d = np.fromfile(f, "f4").reshape(48, -1, 11); os.unlink(f)
         ok = d[..., 10] < .5; e = np.degrees(np.abs(d[..., 1:4] - d[..., 4:7]))
         return dict(acro_err=float(e[ok].mean()), acro_lost=float(1 - ok[:, -1].mean()), acro_roll=float(e[..., 0][ok].mean()), acro_pitch=float(e[..., 1][ok].mean()), acro_yaw=float(e[..., 2][ok].mean()))
     with ThreadPoolExecutor(J) as ex:
-        fa = ex.submit(acro, 0); O = list(ex.map(lap, range(seed0, seed0 + laps // per))); A = fa.result()
+        FA = [ex.submit(acro, s) for s in range(1, 5)]; O = list(ex.map(lap, range(seed0, seed0 + laps // per))); A = [f.result() for f in FA]; A = {k: float(np.mean([a[k] for a in A])) for k in A[0]}
     L = np.array([x for l, _ in O for x in l]); h = np.array([x for _, x in O]); d, c, g, t = L.T; cg = g[c > 0]
     return dict(clean=float((((d > 0) | (g == 18)) & (c == 0)).mean()), stuck1=float(((g == 1) & (c == 0)).mean()), crashed=float(c.mean()), lap_s=float(t[d > 0].mean()) if d.any() else 0.0,
                 miss_p50=float(np.nanmean(h[:, 2])), miss_p90=float(np.nanmean(h[:, 3])), finished=float(d.mean()),

@@ -24,7 +24,7 @@ def js(*a):
     except ValueError: return None
 
 
-def opt(port): return ["-i", KEY, "-p", str(port), "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "LogLevel=ERROR", "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={F}/known_hosts"]
+def opt(port): return ["-i", KEY, "-p", str(port), "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "LogLevel=ERROR", "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={F}/known_hosts"]
 def names(): return sorted(f[:-3] for f in os.listdir(F) if f.endswith(".id"))
 
 
@@ -41,7 +41,9 @@ def take(n):
         q = [l for l in open(F + "/queue").read().splitlines() if l.strip()] if os.path.exists(F + "/queue") else []
         for k, l in enumerate(q):
             if not l.startswith("@") or l.split()[0] == "@" + n:
-                open(F + "/queue", "w").write("\n".join(q[:k] + q[k + 1:]) + "\n"); return l.split(" ", 1)[1] if l.startswith("@") else l
+                open(F + "/queue", "w").write("\n".join(q[:k] + q[k + 1:]) + "\n"); l = l.split(" ", 1)[1] if l.startswith("@") else l
+                if not os.path.exists(D + "/" + l.split()[0]): return l
+                note(f"NOT RUN, the name is taken: {l}")
     return None
 
 
@@ -55,6 +57,7 @@ def step(n):
     if not os.path.exists(f"{F}/{n}.ssh"): return
     h, p = open(f"{F}/{n}.ssh").read().split(); ssh = lambda c, t=60, **k: run(["ssh", *opt(p), "root@" + h, c], t, **k); rs = "ssh " + " ".join(opt(p))
     if not os.path.exists(f"{F}/{n}.ready") and not ssh("pgrep -f 'exp[.]py' > /dev/null && echo busy").stdout.startswith("busy"):     # (remove NAME.ready: the code sent and built again, after its run)
+        run(["rsync", "-az", "-e", rs, f"root@{h}:/root/out/", D + "/"], 300)      # (the last run's end, before its results wait for the build)
         state[n] = "setting up"; r = run(["rsync", "-az", "--exclude", ".git", "--exclude", "ts_logs", "--exclude", "__pycache__", "--exclude", "*.gif", "--exclude", "*.mp4", "-e", rs, R + "/", f"root@{h}:/root/PufferLib5/"], 900)
         if r.returncode: state[n] = "no contact"; os.remove(f"{F}/{n}.ssh"); return
         r = ssh("bash /root/PufferLib5/ts_cloud/scratch/setup.sh; ls -la /root/PufferLib5/puffer_scratch /root/gate_fit /root/jc_fit && nvidia-smi --query-gpu=name --format=csv,noheader", 1500)

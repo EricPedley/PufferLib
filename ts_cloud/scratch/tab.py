@@ -16,4 +16,4 @@ for n in sorted(os.listdir(D)):
 print()
 for g, r in G.items():
     if len(r) > 1: row(f"{g}* ({len(r)})", sum(x[0] for x in r) / len(r), sum(x[1] for x in r) / len(r), {k: sum(x[2].get(k, 0) for x in r) / len(r) for k, _, _ in K})
-print("fm4         20000        " + "      85      11       5       0       6    12.1    0.45    1.31    0.63       7    44.9       0")
+print("fm4         20000        " + "      85      11       5       0       6    12.1    0.45    1.31    0.63       7    46.7       0")

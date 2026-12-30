@@ -1,6 +1,8 @@
 #!/bin/bash
 # On the instance: dependencies, the trainer with the fitted aerodynamics (./puffer_scratch, and one built with "$1" as $2),
 # the lattice evaluators.  No teacher, no fixed noise: the policy starts from random weights.
+# (RTX 50 cards fly the gates wrongly from the first step -- the same code and seed, 5.5 m of miss for 1.15 -- and learn badly: not used, not explained)
+nvidia-smi --query-gpu=name --format=csv,noheader | grep -q 'RTX 50' && { echo 'an RTX 50 card'; exit 1; }
 cd /root/PufferLib5; mkdir -p /root/out /root/ck local/lib
 if [ ! -f /root/deps_ok ]; then
   export DEBIAN_FRONTEND=noninteractive

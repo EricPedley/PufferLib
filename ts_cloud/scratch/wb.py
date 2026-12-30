@@ -11,7 +11,11 @@ def new(p):
     if not os.path.exists(p): return []
     with open(p) as f:
         f.seek(pos.get(p, 0)); s = f.read(); s = s[:s.rfind("\n") + 1]; pos[p] = pos.get(p, 0) + len(s)
-    return [json.loads(x) for x in s.splitlines()]
+    r = []
+    for x in s.splitlines():
+        try: r.append(json.loads(x))
+        except ValueError: pass          # (a file replaced by another run's of the same name)
+    return r
 
 
 while True:

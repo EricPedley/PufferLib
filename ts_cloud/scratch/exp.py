@@ -1,8 +1,8 @@
 """One training run from random weights, on the instance; its checkpoints flown on the lattice as they come.
     exp.py NAME STEPS [exe=puffer_scratch] [init=FILE.bin] [evals=8] [x.ENVVAR=value ...] [section.key=value ...]
-The defaults are the recipe of 12-30 (runs Z8a-Z8d): exp.py NAME 9e8, about 9 minutes on an RTX 4070. Over the first 60 % the gate
-narrows from 3 m to 1 m and the costs of a crash, of turning and of moving the motors grow to their full size; the noise shrinks on a
-schedule and the learning rate falls 20 times. Lap time varies with the seed: train a few (base.seed=N), keep the best on ev.py.
+The defaults are the recipe of 12-30 (run YG3a): exp.py NAME 9e8, about 9 minutes on an RTX 4070 (not an RTX 50: setup.sh). Over the
+first 60 % the gate narrows from 3 m to 1 m and the costs of a crash, of turning and of moving the motors grow to their full size; the
+noise shrinks on a schedule and the learning rate falls 20 times. Seeds differ: train a few (base.seed=N), keep the best on ev.py.
 -> /root/out/NAME/: config.json, train.jsonl (each update), evals.jsonl, policies, trajectory of the last evaluation, train.log"""
 import glob, json, os, subprocess, sys, time
 import numpy as np
@@ -11,18 +11,19 @@ from ev import ev, R
 os.chdir(R)
 name, steps = sys.argv[1], int(float(sys.argv[2])); kv = dict(a.split("=", 1) for a in sys.argv[3:])
 X = {"PUF_REWARD_CLIP": "50",       # the trainer clips rewards to +-1 without it
-     "PUF_STD": "0.2:0.1", "PUF_LR_GEO": "1",      # the exploration noise's schedule (no entropy bonus); the learning rate falls geometrically
-     "TS_GATE_FLOOR": "-1", "TS_COST_FROM": "0.19", "TS_DZ_END": "10"}      # see tailsitter.cu
+     "PUF_STD": "0.2:0.07", "PUF_LR_GEO": "1",      # the exploration noise's schedule (no entropy bonus); the learning rate falls geometrically
+     "TS_GATE_FLOOR": "-1", "TS_COST_FROM": "0.19", "TS_W_TIME": "1", "TS_HOLD": "3", "TS_HOLD_SHARP": "0.25", "TS_MAN_RP": "3", "TS_MAN_YS": "0.1",      # see tailsitter.cu
+     "PUF_TV": "0.3"}               # the motors' smoothness: a cost on the mean action's steps, in the loss (algo.cu)
 X.update({k[2:]: kv.pop(k) for k in list(kv) if k.startswith("x.")})      # x.NAME=value: the trainer's environment
 exe, init, ne = kv.pop("exe", "puffer_scratch"), kv.pop("init", None), int(kv.pop("evals", 8))
 P = {"vec.total_agents": 4096, "vec.num_buffers": 1, "train.horizon": 128, "train.minibatch_size": 32768, "policy.hidden_size": 96, "policy.num_layers": 2,
      # the task: fm4's
      "env.course_mode": 0, "env.p_start_zero": 1, "env.ins": 1, "env.ins_scale": 2, "env.oracle": 0, "env.wind_est": 1, "env.wind_model": 1, "env.w20_max": 8,
      "env.wind_pow": 1, "env.ground": 1.5, "env.ground_max": 8, "env.ref_sync": 0, "env.max_steps": 5000, "env.dr_start": 1, "env.w_vel": 0, "env.w_att": 0, "env.w_act": 0, "env.w_rate": 0.0002,
-     "env.w_alive": 3, "env.w_pos": 0.2, "env.crash_penalty": 16, "env.gate_soft_m": 3, "env.gate_soft_p": 0, "env.gate_soft_end": 1, "env.p_poly": 0.2, "env.p_dense": 0.8, "env.fin_v": 18, "env.w_da": 0.015, "env.w_da_pwm": 0, "env.w_dz_pwm": 0.05,
+     "env.w_alive": 3, "env.w_pos": 0.2, "env.crash_penalty": 16, "env.gate_soft_m": 3, "env.gate_soft_p": 0, "env.gate_soft_end": 1, "env.p_poly": 0.2, "env.p_dense": 0.8, "env.fin_v": 18, "env.w_da": 0.015, "env.w_da_pwm": 0, "env.w_dz_pwm": 0,
      "env.man_scale": 0.065, "env.man_w_du": 0.0381, "env.man_w_dd": 0,
      # PPO
-     "train.learning_rate": 0.003, "train.min_lr_ratio": 0.05, "train.ent_coef": 0, "train.clip_coef": 0.2, "train.gamma": 0.9772, "train.gae_lambda": 0.9, "train.vf_coef": 0.5, "train.replay_ratio": 3.0}
+     "train.learning_rate": 0.003, "train.min_lr_ratio": 0.05, "train.ent_coef": 0, "train.clip_coef": 0.2, "train.gamma": 0.9772, "train.gae_lambda": 0.9, "train.vf_coef": 0.2, "train.replay_ratio": 3.0}
 P["env.gate_soft_ramp"] = int(0.6 * steps * 2 / float(kv.get("vec.total_agents", P["vec.total_agents"])))      # (control steps: two to a policy step)
 P.update({k: float(v) if v.replace(".", "").replace("e-", "").isdigit() else v for k, v in kv.items()})
 O, CK = f"/root/out/{name}", f"/root/ck/{name}"; os.makedirs(O + "/policies")

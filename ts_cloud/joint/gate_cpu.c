@@ -59,6 +59,7 @@ int main(int c, char **v) {
     e.substeps=4; e.max_steps=1000000; e.max_pos_err=1e9f; e.dr_scale=atof(v[7]); e.dr_start=1; e.p_start_zero=1;
     e.w20_max=atof(v[6]); e.wind_model=1; e.wind_pow=1; e.wind_alt=10; e.gust_vref=6; e.noise_cap=1; e.obs_noise=1; e.ground=atof(getenv("GROUND")?:"10");
     e.ins=atoi(v[8]); e.ins_scale=2; e.wind_est=1; e.rng=atoi(getenv("SEED")?:"7"); ts_init(&e); TSModel*m=(TSModel*)e.m; if(getenv("THRUST")) m->thrust_scale*=atof(getenv("THRUST"));
+    const double HF=atof(getenv("HOLD_FROM")?:"0");      // the hold's distance from this long (s) after the finish
     const int ES=getenv("EST")!=0; static float db[16][4]; float nz[4]={0}; int D=atoi(getenv("DLY")?:"0"); float NS=atof(getenv("NOISE")?:"0"); int st=0,sg[WP_MAX]={0}; double sv=0; double Tg=0,Tm=0; int good=0,tot=0,fin=0,dead=0; double sat=0,hd=0,ht=0; 
     FILE*TR=getenv("TRAJ")?fopen(getenv("TRAJ"),"w"):0;       // 50 Hz: episode t, x y z (y up), v, quaternion, rates, elevons L R (deg), pwm R L, gate, done, crashed
     for(int ep=0;ep<ne;ep++){
@@ -84,7 +85,7 @@ int main(int c, char **v) {
             if(tm>0){cr=1;break;}
             real er=0,et; if(ES&&done) for(int q=0;q<3;q++) p1[q]=e.xe[q];
 
-            if(done){ real d[3]={p1[0]-w.p[n-1][0],p1[1]-w.p[n-1][1],p1[2]-w.p[n-1][2]}; hd+=sqrt(ts_dot(d,d)); ht++; sat+=.5*((u[2]>.97)+(u[3]>.97)); THR+=.5*(u[2]+u[3]); if(!e.ins) ; EY+=e.xe[1]-p1[1]; HY+=p1[1]-w.p[n-1][1]; }
+            if(done){ real d[3]={p1[0]-w.p[n-1][0],p1[1]-w.p[n-1][1],p1[2]-w.p[n-1][2]}; if(k*.004-tf>=HF){ hd+=sqrt(ts_dot(d,d)); ht++; } sat+=.5*((u[2]>.97)+(u[3]>.97)); THR+=.5*(u[2]+u[3]); if(!e.ins) ; EY+=e.xe[1]-p1[1]; HY+=p1[1]-w.p[n-1][1]; }
             else if(wp_crossed(&w,g,p0,e.ins?e.xe:x,&er)){ if(!wp_crossed(&w,g,pt,p1,&et)) et=er; if(ES){ et=er; for(int q=0;q<3;q++){ pt[q]=p0[q]; p1[q]=e.xe[q]; } }
                 { real sd0=wp_side(&w,g,pt),sd1=wp_side(&w,g,p1),f=sd1!=sd0?-sd0/(sd1-sd0):0; f=ts_clip(f,0,1); real cy=pt[1]+f*(p1[1]-pt[1])-w.p[g][1]; if(NM<200000){ MV[NM]=cy; ML[NM]=sqrt(fmax(et*et-cy*cy,0)); MT[NM++]=et; } }
                 ng++; miss+=et; tot++; good+=et<2; if(g==n-1){done=1;tf=k*.004;} else g=wp_advance(&w,g,e.ins?e.xe:x); }
@@ -98,7 +99,7 @@ int main(int c, char **v) {
         if(done){fin++;Tg+=tf;} if(cr)dead++; if(!done&&!cr){ st++; sg[g]++; sv+=sqrt(ts_dot(x+3,x+3)); } Tm+=miss; 
     }
     if(getenv("WHERE")){ printf("%s stuck %d, end speed %.1f, at gate:",strrchr(v[1],'/')+1,st,sv/(st?st:1)); for(int i=0;i<n;i++) if(sg[i]) printf(" %d:%d",i,sg[i]); printf("\n"); }
-    printf("delay %2d ms noise %.2f ",D*4,NS); printf("%-10s rounded %s wind %s dr %s ins %s | finished %3d/%d in %5.1f s | crashed %d | gates/ep %.1f, good %.0f%%, mean miss %.2f | hold: at full %.0f%%, %.1f m\n",strrchr(v[1],'/')+1,v[4],v[6],v[7],v[8],fin,ne,fin?Tg/fin:0,dead,(double)tot/ne,100.0*good/(tot?tot:1),Tm/(tot?tot:1),100*sat/(ht?ht:1),hd/(ht?ht:1));
+    printf("delay %2d ms noise %.2f ",D*4,NS); printf("%-10s rounded %s wind %s dr %s ins %s | finished %3d/%d in %5.1f s | crashed %d | gates/ep %.1f, good %.0f%%, mean miss %.2f | hold: at full %.0f%%, %.2f m\n",strrchr(v[1],'/')+1,v[4],v[6],v[7],v[8],fin,ne,fin?Tg/fin:0,dead,(double)tot/ne,100.0*good/(tot?tot:1),Tm/(tot?tot:1),100*sat/(ht?ht:1),hd/(ht?ht:1));
     printf("  hold throttle %.3f, height off finish %.2f, estimate minus true height %.2f\n",THR/ht,HY/ht,EY/ht); qsort(MV,NM,sizeof(real),cmpr); qsort(ML,NM,sizeof(real),cmpr); qsort(MT,NM,sizeof(real),cmpr); qsort(LO,NL,sizeof(real),cmpr); qsort(HL,NL,sizeof(real),cmpr);
     printf("  ground %.1f | miss p50 %.2f p90 %.2f p99 %.2f | vertical p5 %.2f p50 %.2f p95 %.2f | sideways p50 %.2f p90 %.2f | lowest while racing p50 %.1f p10 %.1f p2 %.1f, holding p50 %.1f p10 %.1f p2 %.1f\n",
         e.ground,PCT(MT,NM,.5),PCT(MT,NM,.9),PCT(MT,NM,.99),PCT(MV,NM,.05),PCT(MV,NM,.5),PCT(MV,NM,.95),PCT(ML,NM,.5),PCT(ML,NM,.9),PCT(LO,NL,.5),PCT(LO,NL,.1),PCT(LO,NL,.02),PCT(HL,NL,.5),PCT(HL,NL,.1),PCT(HL,NL,.02));

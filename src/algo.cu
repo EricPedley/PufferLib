@@ -1399,10 +1399,15 @@ __device__ __forceinline__ float safe_continuous_mean(const precision_t* logits,
 
 // PUF_STD=FROM:TO (pufferl.cu): the exploration noise follows a schedule instead of being learned
 static __device__ int g_std_schedule;
-__global__ void logstd_fill(precision_t* p, float v, int n, float dz_mul, float w_dom, float gate_floor, float cost_mul, float w_time) {
+// PUF_TV=w: the policy's mean action, not the noisy one, pays w for how far it moves in a step (in reward's units; the motors, on
+// the waypoints): straight in the loss, so without the exploration noise a cost of the reward's kind drowns in
+static __device__ float g_tv, g_tv_el;       // (PUF_TV_EL: the elevons')
+#define PUF_TV_EPS 0.01f        // below it the cost is quadratic, above it linear
+__global__ void logstd_fill(precision_t* p, float v, int n, float dz_mul, float w_dom, float gate_floor, float cost_mul, float w_time, float man_rp, float hold, float hold_dz, float tv, float man_ys, float tv_el, float hold_sharp) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x) p[i] = from_float(v);
+    if (blockIdx.x == 0 && threadIdx.x == 0) { g_tv = tv; g_tv_el = tv_el; }
 #ifdef TS_GATE
-    if (blockIdx.x == 0 && threadIdx.x == 0) { g_ts_noise2 = 4.0f * expf(2.0f * v); g_ts_wdz_mul = dz_mul; g_ts_w_dom = w_dom; g_ts_gate_floor = gate_floor; g_ts_cost_mul = cost_mul; g_ts_w_time = w_time; }
+    if (blockIdx.x == 0 && threadIdx.x == 0) { g_ts_noise2 = 4.0f * expf(2.0f * v); g_ts_wdz_mul = dz_mul; g_ts_w_dom = w_dom; g_ts_gate_floor = gate_floor; g_ts_cost_mul = cost_mul; g_ts_w_time = w_time; g_ts_man_rp = man_rp; g_ts_man_ys = man_ys; g_ts_hold_sharp = hold_sharp; g_ts_hold = hold; g_ts_hold_dz = hold_dz; }
 #endif
 }
 
@@ -1457,6 +1462,11 @@ struct PPOGraphArgs {
 #ifdef PUF_BC_COL
     const precision_t* obs;     // (the teacher's columns)
     int obs_size;
+#endif
+#ifdef PUF_GAMMA2_COL
+    const precision_t* tv_obs;  // PUF_TV
+    const precision_t* terminals;
+    int tv_obs_size;
 #endif
 };
 
@@ -1709,6 +1719,22 @@ __global__ void ppo_loss_compute(
                     a.grad_logits[at_base + h] += 2.0f * to_float(bo[0]) * (mean - to_float(bo[1 + h])) * inv_NT;
                 }
 #endif
+#ifdef PUF_GAMMA2_COL
+                const float tv = h < 2 ? g_tv_el : g_tv;
+                if (tv > 0.0f && to_float(g.tv_obs[(size_t)nt * g.tv_obs_size + PUF_GAMMA2_COL]) > 0.5f) {
+                    const int t = nt % a.T_seq, w = a.A_total + 1;      // (a terminal at t: t is an episode's first)
+                    float d = 0.0f;
+                    if (t > 0 && to_float(g.terminals[nt]) == 0.0f) {
+                        const float x = mean - safe_continuous_mean(a.logits, logits_base - w + h);
+                        d += x / sqrtf(x * x + PUF_TV_EPS * PUF_TV_EPS);
+                    }
+                    if (t < a.T_seq - 1 && to_float(g.terminals[nt + 1]) == 0.0f) {
+                        const float x = safe_continuous_mean(a.logits, logits_base + w + h) - mean;
+                        d -= x / sqrtf(x * x + PUF_TV_EPS * PUF_TV_EPS);
+                    }
+                    a.grad_logits[at_base + h] += tv * d * inv_NT;
+                }
+#endif
                 a.grad_logstd[nt * a.num_atns + h] =
                     d_new_logp * (diff * diff / var - 1.0f) + d_entropy_term;
                 if (g_std_schedule) a.grad_logstd[nt * a.num_atns + h] = 0.0f;
@@ -1820,6 +1846,11 @@ void ppo_loss_fwd_bwd(
 #ifdef PUF_BC_COL
         .obs = graph.mb_obs.data,
         .obs_size = (int)(numel(graph.mb_obs.shape) / total),
+#endif
+#ifdef PUF_GAMMA2_COL
+        .tv_obs = graph.mb_obs.data,
+        .terminals = graph.mb_terminals.data,
+        .tv_obs_size = (int)(numel(graph.mb_obs.shape) / total),
 #endif
     };
 
