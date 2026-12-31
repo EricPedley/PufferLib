@@ -399,6 +399,11 @@ __device__ static inline const WPSet *gset(const Env *e, GateBufs b, int i) { re
 #define GATE_HOME_MIN 4.0f
 #define GATE_HOME_MAX 6.0f
 #endif
+// GATE_P_APPR of the hover-to-hover courses begin 2-8 m from the home, with the home as the first gate: the firmware flies to the
+// start from wherever the mode is switched on.  Without them some policies stop at the start for good (ts_logs/joint/tools/approach.py)
+#ifndef GATE_P_APPR
+#define GATE_P_APPR 0.0f
+#endif
 #define GATE_V_MAX 12.0f
 __device__ static void proc_course(Env *e, WPSet *w, GateBufs b) {
     real P[20][3];
@@ -443,6 +448,11 @@ __device__ static void proc_course(Env *e, WPSet *w, GateBufs b) {
         const real A[3] = {0.5f * (H[0] + P[0][0]), P[0][1], 0.5f * (H[2] + P[0][2])};
         int n = 0;
         real Q[26][3];
+        if (GATE_P_APPR > 0.0f && ts_unif(e, 0.0f, 1.0f) < GATE_P_APPR) {     // from a hover elsewhere to the home first, as the firmware starts a lap
+            const real a = ts_unif(e, 0.0f, 2.0f * TS_PI), ds = ts_unif(e, 2.0f, 8.0f);
+            Q[0][0] = H[0] + ds * cosf(a); Q[0][1] = H[1] + ts_unif(e, -1.0f, 1.0f); Q[0][2] = H[2] + ds * sinf(a);
+            n = 1;
+        }
         for (int q = 0; q < 3; q++) { Q[n][q] = H[q]; Q[n + 1][q] = A[q]; }
         n += 2;
         for (int i = 0; i <= K; i++, n++) for (int q = 0; q < 3; q++) Q[n][q] = P[i < K ? i : 0][q];

@@ -18,7 +18,7 @@ ln -sf $NV/nccl/lib/libnccl.so.2 local/lib/libnccl.so; ln -sf $NV/cudnn/lib/libc
 source local/env.sh
 python3 ocean/tailsitter/gen_gpu.py && python3 ocean/tailsitter/gen_wp_gpu.py
 DR="-DTS_DR_FLIGHT -DTS_DR_THRUST -DTS_DR_SIDESLIP"
-TASK="-DTS_JOINT -DTS_WIND_OBS -DTS_GATE -DTS_GATE_PROC -DWP_NOSPEED -DWP_FINE -DGATE_GROUND_LOW -DGATE_EST -DGATE_P_DENSE=0.6f -DGATE_P_HOVER=0.4f -DGATE_P_H2H=0.5f -DGATE_HOME_MIN=3.0f -DGATE_HOME_MAX=6.0f -DGATE_HOLD_SHARP=0.5f -DGATE_HOLD_RATE=2.0f -DGATE_P_FIN=0.3f"      # fm4's
+TASK="-DTS_JOINT -DTS_WIND_OBS -DTS_GATE -DTS_GATE_PROC -DWP_NOSPEED -DWP_FINE -DGATE_GROUND_LOW -DGATE_EST -DGATE_P_DENSE=0.6f -DGATE_P_HOVER=0.4f -DGATE_P_H2H=0.5f -DGATE_HOME_MIN=3.0f -DGATE_HOME_MAX=6.0f -DGATE_HOLD_SHARP=0.5f -DGATE_HOLD_RATE=2.0f -DGATE_P_FIN=0.3f -DGATE_P_APPR=0.5f"      # fm4's, and the approach to the start (12-31)
 NVCC_OPT_LEVEL=-O3 NVCC_EXTRA="-DPUF_SMALL_ACTION_INIT -Xcompiler=-O3,-march=native,-fno-math-errno,-fno-trapping-math -DTS_AERO_MLP -DPUF_GAMMA2_COL=25 -DPUF_GAMMA2=0.9975f -DPUF_LAMBDA2=${LAM:-0.976f} $DR $TASK $1" ./build.sh tailsitter ${2:-puffer_scratch} --cu --float > build.log 2>&1
 # ... and with the FC's own time from the inputs to the outputs (exp.py exe=puffer_late)
 NVCC_OPT_LEVEL=-O3 NVCC_EXTRA="-DPUF_SMALL_ACTION_INIT -Xcompiler=-O3,-march=native,-fno-math-errno,-fno-trapping-math -DTS_AERO_MLP -DPUF_GAMMA2_COL=25 -DPUF_GAMMA2=0.9975f -DPUF_LAMBDA2=${LAM:-0.976f} $DR -DTS_DR_COMPUTE -DTS_COMPUTE_LO=0.0 -DTS_COMPUTE_HI=0.008 $TASK $1" ./build.sh tailsitter puffer_late --cu --float > build3.log 2>&1
