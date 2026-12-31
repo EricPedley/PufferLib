@@ -338,6 +338,7 @@ static __device__ float g_ts_man_rp = 1.0f;      // TS_MAN_RP: acro's roll and p
 static __device__ float g_ts_man_ys = 0.5f;      // TS_MAN_YS: the yaw error (rad/s) at which its pay is down to 1/e: smaller, more precise
 static __device__ float g_ts_hold = 1.0f;        // TS_HOLD: the pay of holding the finish, times this
 static __device__ float g_ts_man_yw = 5.0f;      // TS_MAN_YW: the yaw's weight in the manual reward
+static __device__ float g_ts_warm = 0.0f;        // TS_WARM: control steps an airframe before the gate's width starts to tighten
 static __device__ float g_ts_man_yl = 0.2f;      // TS_MAN_YL: what a rad/s of yaw error costs beside it
 static __device__ float g_ts_hold_om = 0.0f;     // TS_HOLD_OM: how much a rad/s of turning takes off the hold's pay
 static __device__ float g_ts_hold_sharp = 0.5f;  // TS_HOLD_SHARP: ... and the distance (m) at which it is half
@@ -878,7 +879,7 @@ __global__ void ts_kstep_gate(Env *envs, obs_t *observations, const float *actio
                     if (!wp_crossed(w, q->g, q->pt0, pt1, &errt)) errt = err;
 #endif
                     // the gate's width tightens over training from soft_m to soft_end (soft_ramp control steps per airframe)
-                    const float sm_ = b.soft_end > 0.0f ? b.soft_m * powf(b.soft_end / b.soft_m, fminf(1.0f, (float)e->env_steps / b.soft_ramp)) : b.soft_m;
+                    const float sm_ = b.soft_end > 0.0f ? b.soft_m * powf(b.soft_end / b.soft_m, fminf(1.0f, fmaxf(0.0f, (float)e->env_steps - g_ts_warm) / b.soft_ramp)) : b.soft_m;
                     r += sm_ > 0.0f ? e->w_alive * (b.soft_p > 0.0f ? 1.0f / (1.0f + powf((float)errt / sm_, b.soft_p)) : fmaxf(1.0f - (float)errt / sm_, g_ts_gate_floor))
                                     : e->w_alive * fmaxf(1.0f - (float)errt / b.bonus_m, -GATE_MISS_CAP);
                     b.gate[i] = wp_advance(w, q->g, gview(e));

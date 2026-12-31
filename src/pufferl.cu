@@ -1599,6 +1599,11 @@ void train_impl(PuffeRL* pufferl, RolloutBuf* src_arg) {
     // total_timesteps/batch — multi-GPU would otherwise only traverse 1/W of the
     // cosine and never reach min_lr / min_ent.
     int total_epochs = hypers->total_timesteps / hypers->world_size / batch_size;
+    // TS_WARM=STEPS: every schedule (learning rate, noise, the costs, the gate's width) stands at its start for this long, then runs over
+    // the rest: until the policy can fly there is nothing to tighten
+    static const double warm_steps = getenv("TS_WARM") ? atof(getenv("TS_WARM")) : 0.0;
+    const int warm_epochs = (int)(warm_steps / hypers->world_size / batch_size);
+    total_epochs -= warm_epochs; current_epoch = current_epoch > warm_epochs ? current_epoch - warm_epochs : 0;
     if (anneal_lr) {
         float lr_min = hypers->min_lr_ratio * hypers->lr;
         float lr = cosine_annealing(hypers->lr, lr_min, current_epoch, total_epochs);
@@ -1680,7 +1685,7 @@ void train_impl(PuffeRL* pufferl, RolloutBuf* src_arg) {
         logstd_fill<<<1, 64, 0, train_stream>>>(dw_std->logstd.data, pufferl->next_logstd, n,
             powf(dz_end, fminf(1.0f, (float)(current_epoch + 1) / (0.6f * total_epochs))), w_dom, gate_floor,
             powf(cost_from, 1.0f - fminf(1.0f, (float)(current_epoch + 1) / (0.6f * total_epochs))), w_time, man_rp, hold, hold_dz,
-            tv * tv_mul, man_ys, tv_el * tv_mul, hold_sharp, man_yw, hold_om, man_yl);
+            tv * tv_mul, man_ys, tv_el * tv_mul, hold_sharp, man_yw, hold_om, man_yl, (float)(2.0 * warm_steps / hypers->total_agents)      /* (two control steps to a policy step) */);
     }
 
     cudaStreamSynchronize(train_stream);

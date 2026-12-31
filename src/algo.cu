@@ -1403,11 +1403,11 @@ static __device__ int g_std_schedule;
 // the waypoints): straight in the loss, so without the exploration noise a cost of the reward's kind drowns in
 static __device__ float g_tv, g_tv_el;       // (PUF_TV_EL: the elevons')
 #define PUF_TV_EPS 0.01f        // below it the cost is quadratic, above it linear
-__global__ void logstd_fill(precision_t* p, float v, int n, float dz_mul, float w_dom, float gate_floor, float cost_mul, float w_time, float man_rp, float hold, float hold_dz, float tv, float man_ys, float tv_el, float hold_sharp, float man_yw, float hold_om, float man_yl) {
+__global__ void logstd_fill(precision_t* p, float v, int n, float dz_mul, float w_dom, float gate_floor, float cost_mul, float w_time, float man_rp, float hold, float hold_dz, float tv, float man_ys, float tv_el, float hold_sharp, float man_yw, float hold_om, float man_yl, float warm) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x) p[i] = from_float(v);
     if (blockIdx.x == 0 && threadIdx.x == 0) { g_tv = tv; g_tv_el = tv_el; }
 #ifdef TS_GATE
-    if (blockIdx.x == 0 && threadIdx.x == 0) { g_ts_noise2 = 4.0f * expf(2.0f * v); g_ts_wdz_mul = dz_mul; g_ts_w_dom = w_dom; g_ts_gate_floor = gate_floor; g_ts_cost_mul = cost_mul; g_ts_w_time = w_time; g_ts_man_rp = man_rp; g_ts_man_ys = man_ys; g_ts_hold_sharp = hold_sharp; g_ts_man_yw = man_yw; g_ts_man_yl = man_yl; g_ts_hold_om = hold_om; g_ts_hold = hold; g_ts_hold_dz = hold_dz; }
+    if (blockIdx.x == 0 && threadIdx.x == 0) { g_ts_noise2 = 4.0f * expf(2.0f * v); g_ts_warm = warm; g_ts_wdz_mul = dz_mul; g_ts_w_dom = w_dom; g_ts_gate_floor = gate_floor; g_ts_cost_mul = cost_mul; g_ts_w_time = w_time; g_ts_man_rp = man_rp; g_ts_man_ys = man_ys; g_ts_hold_sharp = hold_sharp; g_ts_man_yw = man_yw; g_ts_man_yl = man_yl; g_ts_hold_om = hold_om; g_ts_hold = hold; g_ts_hold_dz = hold_dz; }
 #endif
 }
 

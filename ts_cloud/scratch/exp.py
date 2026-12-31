@@ -1,5 +1,5 @@
 """One training run from random weights, on the instance; its checkpoints flown on the lattice as they come.
-    exp.py NAME STEPS [exe=puffer_scratch] [init=FILE.bin] [evals=8] [x.ENVVAR=value ...] [section.key=value ...]
+    exp.py NAME STEPS [exe=puffer_scratch] [init=FILE.bin] [evals=8] [warm=STEPS] [x.ENVVAR=value ...] [section.key=value ...]
 The defaults are the recipe of 12-30 (run YR1a): exp.py NAME 1.8e9, about 18 minutes on an RTX 4070 (not an RTX 50: setup.sh); at 9e8 the
 laps are slower, the rest nearly as good. Over the first 60 % the gate narrows from 3 m to 0.85 m and the costs of a crash, of turning and of moving the motors grow to their full size; the
 noise shrinks on a schedule and the learning rate falls 20 times. Seeds differ: train a few (base.seed=N), keep the best on ev.py.
@@ -16,6 +16,7 @@ X = {"PUF_REWARD_CLIP": "50",       # the trainer clips rewards to +-1 without i
      "TS_GATE_FLOOR": "-1", "TS_COST_FROM": "0.19", "TS_W_TIME": "1", "TS_HOLD": "3", "TS_HOLD_SHARP": "0.25", "TS_HOLD_OM": "1", "TS_MAN_RP": "3", "TS_MAN_YS": "0.1",      # see tailsitter.cu
      "PUF_TV": "0.4"}               # the motors' smoothness: a cost on the mean action's steps, in the loss (algo.cu)
 X.update({k[2:]: kv.pop(k) for k in list(kv) if k.startswith("x.")})      # x.NAME=value: the trainer's environment
+warm = float(kv.pop("warm", 0)); X["TS_WARM"] = f"{warm:.0f}"          # every schedule stands at its start for this many steps, then runs over the rest
 exe, init, ne = kv.pop("exe", "puffer_scratch"), kv.pop("init", None), int(kv.pop("evals", 8))
 P = {"vec.total_agents": 4096, "vec.num_buffers": 1, "train.horizon": 128, "train.minibatch_size": 32768, "policy.hidden_size": 96, "policy.num_layers": 2,
      # the task: fm4's
@@ -25,7 +26,7 @@ P = {"vec.total_agents": 4096, "vec.num_buffers": 1, "train.horizon": 128, "trai
      "env.man_scale": 0.065, "env.man_w_du": 0.0381, "env.man_w_dd": 0,
      # PPO
      "train.learning_rate": 0.003, "train.min_lr_ratio": 0.05, "train.ent_coef": 0, "train.clip_coef": 0.2, "train.gamma": 0.9772, "train.gae_lambda": 0.9, "train.vf_coef": 0.2, "train.replay_ratio": 3.0}
-P["env.gate_soft_ramp"] = int(0.6 * steps * 2 / float(kv.get("vec.total_agents", P["vec.total_agents"])))      # (control steps: two to a policy step)
+P["env.gate_soft_ramp"] = int(0.6 * (steps - warm) * 2 / float(kv.get("vec.total_agents", P["vec.total_agents"])))      # (control steps: two to a policy step)
 P.update({k: float(v) if v.replace(".", "").replace("e-", "").isdigit() else v for k, v in kv.items()})
 O, CK = f"/root/out/{name}", f"/root/ck/{name}"; os.makedirs(O + "/policies")
 B = int(P["vec.total_agents"] * P["train.horizon"]); every = max(1, int(steps / B / ne))
