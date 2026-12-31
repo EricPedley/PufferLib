@@ -77,7 +77,7 @@ Full length (1.8B) only for a recipe that has won short.
 | (firmware) | ZJ1, 24 laps, 24 acro tests | | no lap lost, three waits of 10-15 s; miss 0.65 / 1.43 (0.80 / 1.83), lap turning 1.72 (2.78), lap motors 0.69 (0.76): clearly better; hold 0.47 (0.44), hover motors 0.23 (0.38), hover turning 0.38 (0.55): no clear difference lap by lap; yaw 1.63 (1.21) clearly worse; laps 17.3 s |
 | (look) | is it the network's memory that hangs? (`WIPE`: cleared every 10 / 4 s) | a hanging airframe comes free | wrong: ZF1 44 -> 43 / 35 of 240 |
 
-**Where it stands (12-31, 20 runs, $0.62).** None beats fm4 on every score but the lap time. Over 24 laps and 24 acro tests on the firmware:
+**Where it stands (12-31, 24 runs, $0.62).** None beats fm4 on every score but the lap time. Over 24 laps and 24 acro tests on the firmware:
 
 | | fm4 | ZE4 | ZH1 | ZI1 | ZJ1 |
 |---|---|---|---|---|---|
