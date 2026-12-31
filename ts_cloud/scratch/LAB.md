@@ -73,4 +73,24 @@ Full length (1.8B) only for a recipe that has won short.
 | (firmware) | ZI1, 24 laps, 24 acro tests | | no lap lost, no long wait; better than fm4 on miss 0.64 / 1.33 (0.80 / 1.83), hover motors 0.18 (0.38), hover turning 0.44 (0.55), lap turning 2.10 (2.78), lap motors 0.74 (0.76), roll, pitch; hold 0.63 (0.44) clearly worse, a steady offset of 0.6 m, 0.3 of it height; yaw 1.32 (1.21), not clearly |
 | ZI1b | ZI1 again, seed 3 (chosen beforehand) | the delay result repeats: yaw at 8 ms under 2, shaking under 6 %, firmware yaw 1.1-1.4; the hold another offset, 0.3-0.6 m | right: yaw at 8 ms 1.46, shaking 2.6 %, firmware yaw 1.11 (1.12); hold 0.40 (0.46) on 8 laps. But miss 0.79 / 1.89 (0.79 / 1.67) and one lap hung at the start: no better than ZI1 |
 | (look) | the hang, found (`tools/approach.py`) | a lap started as the firmware does (hovering 5.5 m off, to the start, then the course) hangs in the training simulator too | right: ZF1 44 of 240 and ZI2 30 (both 3 of 12 on the firmware), ZE4 13, ZI1b 11, ZH1 9, ZE4b 2, YT1b 1, ZI1 and fm4 0. Started at the start point, as every training course is: 0-9. Training never showed the approach |
-| ZJ1 | ZI2 with half of the hover-to-hover courses begun 2-8 m from the home (`GATE_P_APPR` 0.5, new) | hangs with the approach 30 -> 0-2 of 240, none on the firmware; the rest as ZI2: miss 0.43, hold 0.25, yaw at 8 ms under 2 | |
+| ZJ1 | ZI2 with half of the hover-to-hover courses begun 2-8 m from the home (`GATE_P_APPR` 0.5, new) | hangs with the approach 30 -> 0-2 of 240, none on the firmware; the rest as ZI2: miss 0.43, hold 0.25, yaw at 8 ms under 2 | wrong: with the approach 30 -> 16, but started at the start 2 -> 13: as many as before. The rest good: miss 0.36, crashes with the delay 8 % (13), yaw at 8 ms 1.45. (The option stays, off by default) |
+| (firmware) | ZJ1, 24 laps, 24 acro tests | | no lap lost, three waits of 10-15 s; miss 0.65 / 1.43 (0.80 / 1.83), lap turning 1.72 (2.78), lap motors 0.69 (0.76): clearly better; hold 0.47 (0.44), hover motors 0.23 (0.38), hover turning 0.38 (0.55): no clear difference lap by lap; yaw 1.63 (1.21) clearly worse; laps 17.3 s |
+| (look) | is it the network's memory that hangs? (`WIPE`: cleared every 10 / 4 s) | a hanging airframe comes free | wrong: ZF1 44 -> 43 / 35 of 240 |
+
+**Where it stands (12-31, 20 runs, $0.62).** None beats fm4 on every score but the lap time. Over 24 laps and 24 acro tests on the firmware:
+
+| | fm4 | ZE4 | ZH1 | ZI1 | ZJ1 |
+|---|---|---|---|---|---|
+| miss, typical / worst tenth (m) | 0.80 / 1.83 | 0.54 / 1.28 | 0.52 / 1.02 | 0.64 / 1.33 | 0.65 / 1.43 |
+| hold (m) | 0.44 | 0.39 | 0.37 | **0.63** | **0.47** |
+| hover: motors (/s), turning (rad/s) | 0.38, 0.55 | 0.22, 0.41 | 0.16, 0.33 | 0.18, 0.44 | 0.23, 0.38 |
+| lap: turning, motors | 2.78, 0.76 | 1.99, 0.71 | 1.81, 0.57 | 2.10, 0.74 | 1.72, 0.69 |
+| acro: roll, pitch (deg/s) | 17.2, 28.0 | 9.0, 23.2 | 9.3, 27.3 | 10.4, 24.9 | 10.0, 26.3 |
+| acro: yaw | 1.21 | **1.52** | **1.51** | **1.32** | **1.63** |
+| longest wait near the first gates (s) | under 5 | 5 | 26 | 7 | 15 |
+| lap time (s) | 13.4 | 16.1 | 17.1 | 14.6 | 17.3 |
+| yaw shaking at the FC's delay, training simulator (% of airframes) | 26 | 43 | 36 | 3.7 | 2.6 |
+| hangs at the start, 480 laps of `approach.py` | 9 | 22 | 12 | 0 | 29 |
+
+What each setting does: the warm-up's length brings speed; the tightening phase after it polish; the miss charged down to -3 fewer wide misses; a crash at 32 no rush into the ground at the finish; a gate of 0.6 m precision; the yaw pay sharpening at the end smoother laps, not a better yaw on the firmware; 0-8 ms of delay a yaw that does not shake; a dearer hold (4) more hangs.
+Open: the hang near the first gates (not the reward, not the memory, not only the start), and 0.1-0.4 deg/s of yaw that only the firmware shows.

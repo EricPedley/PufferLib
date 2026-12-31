@@ -1,4 +1,4 @@
-"""approach.py RUN...: the lap as the firmware starts it: hovering 5.5 m from the start (8 directions), to the start, then the course; training simulator, 240 laps of 45 s. Laps that hang: still at the first three course gates at the end, not crashed"""
+"""approach.py RUN...: the lap as the firmware starts it: hovering 5.5 m from the start (8 directions), to the start, then the course; training simulator, 240 laps of 45 s. Laps that hang: still at the first three course gates at the end, not crashed.  WIPE=N: the network's memory cleared every N evaluator steps (250 a second)"""
 import os, re, subprocess, sys, tempfile, numpy as np
 from concurrent.futures import ThreadPoolExecutor
 os.environ.setdefault('EVX', 'fit'); X = 'gate_' + os.environ['EVX']; sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); from bench import path, R, B

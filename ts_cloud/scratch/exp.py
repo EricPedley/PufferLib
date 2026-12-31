@@ -4,6 +4,8 @@ The defaults are the recipe of 12-30 (run YR1a): exp.py NAME 1.8e9, about 18 min
 laps are slower, the rest nearly as good. Over the first 60 % the gate narrows from 3 m to 0.85 m and the costs of a crash, of turning and of moving the motors grow to their full size; the
 noise shrinks on a schedule and the learning rate falls 20 times. Seeds differ: train a few (base.seed=N), keep the best on ev.py.
 More precise laps and yaw, a less quiet hover (run YT1b): x.TS_HOLD=4 x.TS_HOLD_OM=0.3 x.TS_MAN_YL=1 x.PUF_TV=0.3 env.gate_soft_end=0.8 base.seed=2
+The recipe of 12-31, 1000M steps, 10 minutes (run ZI1; what each part does: LAB.md): exp.py NAME 1e9 warm=2.5e8 exe=puffer_late x.TS_GATE_FLOOR=-3
+    env.crash_penalty=32 env.gate_soft_end=0.6 x.TS_MAN_YS_END=0.04      (run ZH1, better laps, but the yaw may shake at the FC's delay: without exe=puffer_late)
 -> /root/out/NAME/: config.json, train.jsonl (each update), evals.jsonl, policies, trajectory of the last evaluation, train.log"""
 import glob, json, os, subprocess, sys, time
 import numpy as np
