@@ -1,8 +1,8 @@
-"""worth.py RUN...: what leaving the start is worth to the trainer, from laps flown in the training simulator: the discounted pay of the first 3 s after the start is left (gates, time, crashes) against that of hovering there"""
+"""worth.py RUN...: what leaving the start is worth to the trainer, from laps flown in the training simulator: the discounted pay of the lap (gates, progress, time, crashes; the waypoints' own discount, PUF_GAMMA2 in setup.sh; without the hold after it) against that of hovering there"""
 import json, os, re, subprocess, sys, numpy as np
 from concurrent.futures import ThreadPoolExecutor
 os.environ['EVX'] = 'fit'; sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); from bench import path, R, B
-W = np.fromfile(R + '/ts_cloud/joint/course_lap.f64').reshape(-1, 3); W = W - W[0]; DT = float(os.environ.get('DT', .02)); G = float(os.environ.get('GAMMA', .9772))
+W = np.fromfile(R + '/ts_cloud/joint/course_lap.f64').reshape(-1, 3); W = W - W[0]; DT = float(os.environ.get('DT', .02)); G = float(os.environ.get('GAMMA', .9975))
 def one(a):
     f = f'/tmp/claude-1000/s/183054271043/scratchpad/wo{os.path.basename(a[0])}{a[1]}.txt'
     o = subprocess.run(['nice', '-n', '15', f'{B}/gate_fit', a[0], R + '/ts_cloud/joint/course_lap.f64', '19', '1', '20', '4', '1', '1'], cwd=R, env={**os.environ, 'SEED': str(a[1]), 'GROUND': '4', 'EST': '1', 'PER': '1', 'TRAJ': f}, capture_output=True, text=True).stdout
