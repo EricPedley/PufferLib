@@ -94,3 +94,15 @@ Full length (1.8B) only for a recipe that has won short.
 
 What each setting does: the warm-up's length brings speed; the tightening phase after it polish; the miss charged down to -3 fewer wide misses; a crash at 32 no rush into the ground at the finish; a gate of 0.6 m precision; the yaw pay sharpening at the end smoother laps, not a better yaw on the firmware; 0-8 ms of delay a yaw that does not shake; a dearer hold (4) more hangs.
 Open: the hang near the first gates (not the reward, not the memory, not only the start), and 0.1-0.4 deg/s of yaw that only the firmware shows.
+
+## Is it the sharing? (12-31, afternoon)
+
+After a look at the literature: the papers train the critic as a network of its own, mostly one a task, and compare a joint policy with single-task ones. Here the value is one output of the policy's own
+96-unit network, and no single-task policy was ever trained past 100M steps. A specialist below gets what its task gets in a joint run, no more: 2048 airframes, minibatches of 16384, 500M steps
+(warm-up 125M), so as many updates and as many samples of its task as in ZI1.
+
+| run | change | prediction | result |
+|---|---|---|---|
+| ZK1 | ZI1's recipe, laps only (`env.man_p_acro=0`) | sharing costs the laps a little: miss 0.39 -> 0.34, laps 14.6 -> 14 s; hold (0.24) and the waits near the first gates as they are, so those are not from sharing | right on the hold and the hang, wrong on the miss. 240 laps, ZI1 / ZI1b / ZK1: miss 0.39 / 0.50 / 0.38, hold 0.24 / 0.23 / 0.29 (with the FC's delay 0.25 / 0.27 / 0.34), crashes 15 / 12.5 / 6 % (13 / 13 / 13 % with the delay), laps 14.6 / 14.1 / 13.6 s, lap motors 1.27 / 1.25 / 0.99. It hangs at the start too: 2 of 240 with the approach, 3 without (ZI1 0 and 0, ZI1b 11 and 6). So sharing costs the laps about a second and some motor noise, not the hold, not the hang |
+| ZK2 | ZI1's recipe, acro only (`env.man_p_acro=1`) | roll and pitch 5-10 % better; yaw as it is (1.1 at no delay, 1.3 on the firmware) | |
+| ZL1 | ZI1 (joint, 1000M) with a critic of its own a task: 2 x 256, on the simulator's true state, nothing of it in the policy's network (`exe=puffer_sep`) | half of what the specialists gain comes back; if they gain nothing, this gains nothing | |

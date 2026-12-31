@@ -981,8 +981,25 @@ struct Weights {
 #ifndef PUF_CRITIC_H
 #define PUF_CRITIC_H 128
 #endif
+// PUF_SEP_CRITIC: the value is this critic's alone, a network a task (by PUF_GAMMA2_COL): the policy's network carries no value and gets no
+// gradient from it.  Without it the critic is added to the value the policy's network gives.
+#ifdef PUF_SEP_CRITIC
+#define PUF_CRITICS 2
+#else
+#define PUF_CRITICS 1
+#endif
 struct CriticWeights { Prec w1, w2, w3; };
 struct CriticActs { Prec obs, h1, h2, v, g2, g1, d1, d2, d3; };
+#ifdef PUF_SEP_CRITIC
+__global__ void critic_set(precision_t* dec, const precision_t* v0, const precision_t* v1, const precision_t* obs, int obs_size, int n, int cols) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dec[(size_t)i * cols + cols - 1] = to_float(obs[(size_t)i * obs_size + PUF_GAMMA2_COL]) > 0.5f ? v1[i] : v0[i];
+}
+__global__ void critic_task_grad(precision_t* out, const float* g, const precision_t* obs, int obs_size, int task, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = from_float((to_float(obs[(size_t)i * obs_size + PUF_GAMMA2_COL]) > 0.5f ? 1 : 0) == task ? g[i] : 0.0f);
+}
+#endif
 __global__ void critic_relu(precision_t* x, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n && !(to_float(x[i]) > 0.0f)) x[i] = from_float(0.0f);
@@ -1013,22 +1030,41 @@ void critic_reg_acts(CriticActs* a, int in, Allocator* acts, Allocator* grads, i
     alloc_register(grads, &a->d1); alloc_register(grads, &a->d2); alloc_register(grads, &a->d3);
 }
 // dec: (n, actions + 1), its last column the value
-void critic_forward(CriticWeights* c, CriticActs* a, Prec obs, Prec dec, cudaStream_t stream) {
+void critic_value(CriticWeights* c, CriticActs* a, Prec obs, cudaStream_t stream) {
     const int n = a->h1.shape[0], m = n * PUF_CRITIC_H;
     a->obs = obs;
     puf_mm(&obs, &c->w1, &a->h1, stream); critic_relu<<<grid_size(m), BLOCK_SIZE, 0, stream>>>(a->h1.data, m);
     puf_mm(&a->h1, &c->w2, &a->h2, stream); critic_relu<<<grid_size(m), BLOCK_SIZE, 0, stream>>>(a->h2.data, m);
     puf_mm(&a->h2, &c->w3, &a->v, stream);
-    critic_add<<<grid_size(n), BLOCK_SIZE, 0, stream>>>(dec.data, a->v.data, n, dec.shape[ndim(dec.shape) - 1]);
 }
-void critic_backward(CriticWeights* c, CriticActs* a, const float* grad_value, cudaStream_t stream) {
+void critic_forward(CriticWeights* c, CriticActs* a, Prec obs, Prec dec, cudaStream_t stream) {
+    const int n = a->h1.shape[0], cols = dec.shape[ndim(dec.shape) - 1];
+    for (int k = 0; k < PUF_CRITICS; k++) critic_value(c + k, a + k, obs, stream);
+#ifdef PUF_SEP_CRITIC
+    critic_set<<<grid_size(n), BLOCK_SIZE, 0, stream>>>(dec.data, a[0].v.data, a[1].v.data, obs.data, obs.shape[ndim(obs.shape) - 1], n, cols);
+#else
+    critic_add<<<grid_size(n), BLOCK_SIZE, 0, stream>>>(dec.data, a->v.data, n, cols);
+#endif
+}
+void critic_tower_backward(CriticWeights* c, CriticActs* a, const float* grad_value, int task, cudaStream_t stream) {
     const int n = a->h1.shape[0], m = n * PUF_CRITIC_H;
+#ifdef PUF_SEP_CRITIC
+    critic_task_grad<<<grid_size(n), BLOCK_SIZE, 0, stream>>>(a->v.data, grad_value, a->obs.data, a->obs.shape[ndim(a->obs.shape) - 1], task, n);
+#else
     critic_grad<<<grid_size(n), BLOCK_SIZE, 0, stream>>>(a->v.data, grad_value, n);
+#endif
     puf_mm_tn(&a->v, &a->h2, &a->d3, stream);
     puf_mm_nn(&a->v, &c->w3, &a->g2, stream); critic_mask<<<grid_size(m), BLOCK_SIZE, 0, stream>>>(a->g2.data, a->h2.data, m);
     puf_mm_tn(&a->g2, &a->h1, &a->d2, stream);
     puf_mm_nn(&a->g2, &c->w2, &a->g1, stream); critic_mask<<<grid_size(m), BLOCK_SIZE, 0, stream>>>(a->g1.data, a->h1.data, m);
     puf_mm_tn(&a->g1, &a->obs, &a->d1, stream);
+}
+// (before the decoder's backward: with PUF_SEP_CRITIC the value's gradient is cleared here, so none of it reaches the policy's network)
+void critic_backward(CriticWeights* c, CriticActs* a, float* grad_value, cudaStream_t stream) {
+    for (int k = 0; k < PUF_CRITICS; k++) critic_tower_backward(c + k, a + k, grad_value, k, stream);
+#ifdef PUF_SEP_CRITIC
+    cudaMemsetAsync(grad_value, 0, sizeof(float) * a->h1.shape[0], stream);
+#endif
 }
 #endif
 
@@ -1049,15 +1085,15 @@ void arch_backward(Arch* p, Weights& w,
         Activations& activations, Float grad_logits,
         Float grad_logstd, Float grad_value, cudaStream_t stream) {
     int B = grad_logits.shape[0], TT = grad_logits.shape[1];
+#ifdef PUF_PRIV_COL
+    critic_backward(w.critic, activations.critic, grad_value.data, stream);
+#endif
     Prec grad_h = p->decoder.backward(w.decoder,
         activations.decoder, *puf_squeeze(&grad_logits, 0),
         grad_logstd, *puf_squeeze(&grad_value, 0), stream);
     grad_h = p->network.backward(w.network,
         *puf_unsqueeze(&grad_h, 0, B, TT), activations.network, stream);
     p->encoder.backward(w.encoder, activations.encoder, grad_h, stream);
-#ifdef PUF_PRIV_COL
-    critic_backward(w.critic, activations.critic, grad_value.data, stream);
-#endif
     puf_dw_join(stream); // sycn dW GEMMs before muon reads weight grads.
 }
 
@@ -1071,7 +1107,7 @@ Activations arch_reg_train(Arch* p, Weights& w,
     p->decoder.reg_train(w.decoder, a.decoder, acts, grads, B_TT);
     p->network.reg_train(w.network, a.network, acts, grads, B_TT);
 #ifdef PUF_PRIV_COL
-    a.critic = (CriticActs*)calloc(1, sizeof(CriticActs)); critic_reg_acts(a.critic, p->encoder.in_dim, acts, grads, B_TT);
+    a.critic = (CriticActs*)calloc(PUF_CRITICS, sizeof(CriticActs)); for (int k = 0; k < PUF_CRITICS; k++) critic_reg_acts(a.critic + k, p->encoder.in_dim, acts, grads, B_TT);
 #endif
     return a;
 }
@@ -1086,7 +1122,7 @@ Activations arch_reg_rollout(Arch* p, Weights& w,
     p->decoder.reg_rollout(w.decoder, a.decoder, acts, B_inf);
     p->network.reg_rollout(w.network, a.network, acts, B_inf);
 #ifdef PUF_PRIV_COL
-    a.critic = (CriticActs*)calloc(1, sizeof(CriticActs)); critic_reg_acts(a.critic, p->encoder.in_dim, acts, NULL, B_inf);
+    a.critic = (CriticActs*)calloc(PUF_CRITICS, sizeof(CriticActs)); for (int k = 0; k < PUF_CRITICS; k++) critic_reg_acts(a.critic + k, p->encoder.in_dim, acts, NULL, B_inf);
 #endif
     return a;
 }
@@ -1097,8 +1133,10 @@ void weights_init(Arch* p, Weights& w,
     p->decoder.init_weights(w.decoder, seed, stream);
     p->network.init_weights(w.network, seed, stream);
 #ifdef PUF_PRIV_COL
-    puf_kaiming_init(&w.critic->w1, sqrtf(2.0f), (*seed)++, stream); puf_kaiming_init(&w.critic->w2, sqrtf(2.0f), (*seed)++, stream);
-    puf_kaiming_init(&w.critic->w3, 0.1f, (*seed)++, stream);
+    for (CriticWeights* c = w.critic; c < w.critic + PUF_CRITICS; c++) {
+        puf_kaiming_init(&c->w1, sqrtf(2.0f), (*seed)++, stream); puf_kaiming_init(&c->w2, sqrtf(2.0f), (*seed)++, stream);
+        puf_kaiming_init(&c->w3, 0.1f, (*seed)++, stream);
+    }
 #endif
 }
 
@@ -1111,7 +1149,7 @@ Weights weights_create(Arch* p, Allocator* params) {
     p->decoder.reg_params(w.decoder, params);
     p->network.reg_params(w.network, params);
 #ifdef PUF_PRIV_COL
-    w.critic = (CriticWeights*)calloc(1, sizeof(CriticWeights)); critic_reg_params(w.critic, p->encoder.in_dim, params);
+    w.critic = (CriticWeights*)calloc(PUF_CRITICS, sizeof(CriticWeights)); for (int k = 0; k < PUF_CRITICS; k++) critic_reg_params(w.critic + k, p->encoder.in_dim, params);
 #endif
     return w;
 }

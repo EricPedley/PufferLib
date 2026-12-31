@@ -19,12 +19,15 @@ source local/env.sh
 python3 ocean/tailsitter/gen_gpu.py && python3 ocean/tailsitter/gen_wp_gpu.py
 DR="-DTS_DR_FLIGHT -DTS_DR_THRUST -DTS_DR_SIDESLIP"
 TASK="-DTS_JOINT -DTS_WIND_OBS -DTS_GATE -DTS_GATE_PROC -DWP_NOSPEED -DWP_FINE -DGATE_GROUND_LOW -DGATE_EST -DGATE_P_DENSE=0.6f -DGATE_P_HOVER=0.4f -DGATE_P_H2H=0.5f -DGATE_HOME_MIN=3.0f -DGATE_HOME_MAX=6.0f -DGATE_HOLD_SHARP=0.5f -DGATE_HOLD_RATE=2.0f -DGATE_P_FIN=0.3f"      # fm4's (-DGATE_P_APPR=0.5f: courses that begin with an approach to the start, run ZJ1)
-NVCC_OPT_LEVEL=-O3 NVCC_EXTRA="-DPUF_SMALL_ACTION_INIT -Xcompiler=-O3,-march=native,-fno-math-errno,-fno-trapping-math -DTS_AERO_MLP -DPUF_GAMMA2_COL=25 -DPUF_GAMMA2=0.9975f -DPUF_LAMBDA2=${LAM:-0.976f} $DR $TASK $1" ./build.sh tailsitter ${2:-puffer_scratch} --cu --float > build.log 2>&1
+NVCC_OPT_LEVEL=-O3 NVCC_EXTRA="-DPUF_SMALL_ACTION_INIT -Xcompiler=-O3,-march=native,-fno-math-errno,-fno-trapping-math -DTS_AERO_MLP -DPUF_GAMMA2_COL=25 -DPUF_GAMMA2=0.9975f -DPUF_LAMBDA2=${LAM:-0.976f} $DR $TASK $1" ./build.sh tailsitter ${2:-puffer_scratch} --cu --float > build.log 2>&1 &
 # ... and with the FC's own time from the inputs to the outputs (exp.py exe=puffer_late)
-NVCC_OPT_LEVEL=-O3 NVCC_EXTRA="-DPUF_SMALL_ACTION_INIT -Xcompiler=-O3,-march=native,-fno-math-errno,-fno-trapping-math -DTS_AERO_MLP -DPUF_GAMMA2_COL=25 -DPUF_GAMMA2=0.9975f -DPUF_LAMBDA2=${LAM:-0.976f} $DR -DTS_DR_COMPUTE -DTS_COMPUTE_LO=0.0 -DTS_COMPUTE_HI=0.008 $TASK $1" ./build.sh tailsitter puffer_late --cu --float > build3.log 2>&1
+NVCC_OPT_LEVEL=-O3 NVCC_EXTRA="-DPUF_SMALL_ACTION_INIT -Xcompiler=-O3,-march=native,-fno-math-errno,-fno-trapping-math -DTS_AERO_MLP -DPUF_GAMMA2_COL=25 -DPUF_GAMMA2=0.9975f -DPUF_LAMBDA2=${LAM:-0.976f} $DR -DTS_DR_COMPUTE -DTS_COMPUTE_LO=0.0 -DTS_COMPUTE_HI=0.008 $TASK $1" ./build.sh tailsitter puffer_late --cu --float > build3.log 2>&1 &
 # ... and with the critic that sees the true state
 [ -n "$PRIV" ] && NVCC_OPT_LEVEL=-O3 NVCC_EXTRA="-DPUF_SMALL_ACTION_INIT -Xcompiler=-O3,-march=native,-fno-math-errno,-fno-trapping-math -DTS_AERO_MLP -DPUF_GAMMA2_COL=25 -DPUF_GAMMA2=0.9975f -DPUF_LAMBDA2=${LAM:-0.976f} $DR $TASK -DTS_PRIV -DPUF_PRIV_COL=71" ./build.sh tailsitter puffer_priv --cu --float > build2.log 2>&1 || touch build2.log
-grep -hE "error|undefined|Built" build.log build2.log build3.log | sort -u | head -20
+# ... and that one with a critic of its own a task, 2 x 256, on the true state, no part of it in the policy's network (exp.py exe=puffer_sep)
+NVCC_OPT_LEVEL=-O3 NVCC_EXTRA="-DPUF_SMALL_ACTION_INIT -Xcompiler=-O3,-march=native,-fno-math-errno,-fno-trapping-math -DTS_AERO_MLP -DPUF_GAMMA2_COL=25 -DPUF_GAMMA2=0.9975f -DPUF_LAMBDA2=${LAM:-0.976f} $DR -DTS_DR_COMPUTE -DTS_COMPUTE_LO=0.0 -DTS_COMPUTE_HI=0.008 $TASK -DTS_PRIV -DPUF_PRIV_COL=71 -DPUF_SEP_CRITIC -DPUF_CRITIC_H=256 $1" ./build.sh tailsitter puffer_sep --cu --float > build4.log 2>&1 &
+wait      # (the builds run side by side)
+grep -hE "error|undefined|Built" build.log build2.log build3.log build4.log | sort -u | head -20
 C="gcc -O3 -march=native -ffast-math -fno-finite-math-only -w $DR -DTS_JOINT -DTS_WIND_OBS -DWP_NOSPEED -DWP_FINE -Iocean/tailsitter"
 $C ts_cloud/joint/gate_cpu.c -o /root/gate_cpu -lm && $C ts_joint_cpu.c -o /root/jc -lm && echo evaluators built
 $C -DTS_AERO_MLP_CPU ts_cloud/joint/gate_cpu.c -o /root/gate_fit -lm && $C -DTS_AERO_MLP_CPU ts_joint_cpu.c -o /root/jc_fit -lm && echo quick evaluators built
@@ -32,4 +35,4 @@ $C -DTS_AERO_MLP_CPU ts_cloud/joint/gate_cpu.c -o /root/gate_fit -lm && $C -DTS_
 if [ ! -f /root/selfstop ]; then touch /root/selfstop
   setsid nohup bash -c 'sleep 32400; while :; do curl -s -o /dev/null -X PUT -H "Authorization: Bearer $CONTAINER_API_KEY" -H "Content-Type: application/json" -d "{\"state\":\"stopped\"}" "https://console.vast.ai/api/v0/instances/$CONTAINER_ID/"; sleep 60; done' > /dev/null 2>&1 < /dev/null &
 fi
-ls /root/PufferLib5/puffer_scratch /root/PufferLib5/puffer_late
+ls /root/PufferLib5/puffer_scratch /root/PufferLib5/puffer_late /root/PufferLib5/puffer_sep
