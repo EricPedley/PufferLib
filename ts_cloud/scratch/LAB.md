@@ -104,5 +104,24 @@ After a look at the literature: the papers train the critic as a network of its 
 | run | change | prediction | result |
 |---|---|---|---|
 | ZK1 | ZI1's recipe, laps only (`env.man_p_acro=0`) | sharing costs the laps a little: miss 0.39 -> 0.34, laps 14.6 -> 14 s; hold (0.24) and the waits near the first gates as they are, so those are not from sharing | right on the hold and the hang, wrong on the miss. 240 laps, ZI1 / ZI1b / ZK1: miss 0.39 / 0.50 / 0.38, hold 0.24 / 0.23 / 0.29 (with the FC's delay 0.25 / 0.27 / 0.34), crashes 15 / 12.5 / 6 % (13 / 13 / 13 % with the delay), laps 14.6 / 14.1 / 13.6 s, lap motors 1.27 / 1.25 / 0.99. It hangs at the start too: 2 of 240 with the approach, 3 without (ZI1 0 and 0, ZI1b 11 and 6). So sharing costs the laps about a second and some motor noise, not the hold, not the hang |
-| ZK2 | ZI1's recipe, acro only (`env.man_p_acro=1`) | roll and pitch 5-10 % better; yaw as it is (1.1 at no delay, 1.3 on the firmware) | |
-| ZL1 | ZI1 (joint, 1000M) with a critic of its own a task: 2 x 256, on the simulator's true state, nothing of it in the policy's network (`exe=puffer_sep`) | half of what the specialists gain comes back; if they gain nothing, this gains nothing | |
+| ZK2 | ZI1's recipe, acro only (`env.man_p_acro=1`) | roll and pitch 5-10 % better; yaw as it is (1.1 at no delay, 1.3 on the firmware) | half right: roll 41.9 (ZI1 / ZI1b 46.1 / 44.5), pitch the same (73.9; 74.1 / 74.0). Yaw is worse, not equal: mean 9.4 (5.1 / 5.0), twice as far off at every size of command, 19 of 96 flights beyond 15 deg/s (2 / 2); median 1.42 (1.28 / 1.30). The laps teach the network yaw |
+| (firmware) | ZK2 on 12 acro tests, beside ZI1 on the same | | roll 6.2 (11.1), pitch 19.6 (19.7), yaw 3.04 (1.12): the yaw is worse there too |
+| (firmware) | ZK1 on 12 laps, beside ZI1 on the same | | one lap hung at gate 1; miss 0.85 / 1.13 (0.65 / 1.26), hold 0.48 (0.59), hover turning 0.57 (0.46), laps 11.4 s (14.9): faster, not better |
+| ZL1 | ZI1 (joint, 1000M) with a critic of its own a task: 2 x 256, on the simulator's true state, nothing of it in the policy's network (`exe=puffer_sep`) | half of what the specialists gain comes back; if they gain nothing, this gains nothing | wrong, and the best run so far although the specialists gained little. Training simulator, ZI1 / ZI1b / ZL1: hold 0.24 / 0.23 / 0.15, hover turning 0.43 / 0.37 / 0.27, hover motors 0.61 / 0.69 / 0.50, crashes 15 / 12.5 / 8 %, laps 14.6 / 14.1 / 13.4 s, roll 46.1 / 44.5 / 40.7, yaw median 1.28 / 1.30 / 1.23, miss 0.39 / 0.50 / 0.38. Yaw at 8 ms 1.42, shaking 2.6 %. Worse: the worst tenth of misses 1.31 (ZI1 1.03), lap turning 2.47 (2.03). Hangs: 0 of 240 with the approach, 5 without. Trains at 1.0M steps/s, not 1.7M (17 minutes). One seed; which part does it (apart, wider, a task each, the true state) is not known |
+| (firmware) | ZL1, 24 laps, 24 acro tests | | the first to beat fm4 on every score, lap time too; no lap lost, no long wait. Clear lap by lap: hold, hover motors and turning, lap turning and motors, roll. Not clear: miss, lap time, pitch; yaw is a tie (median difference 0.00) |
+
+**Where it stands (12-31, afternoon: 3 runs, $0.12).** Firmware, 24 laps and 24 acro tests:
+
+| | fm4 | ZI1 | ZL1 |
+|---|---|---|---|
+| miss, typical / worst tenth (m) | 0.80 / 1.83 | 0.64 / 1.33 | 0.72 / 1.54 |
+| hold (m) | 0.44 | 0.63 | 0.27 |
+| hover: motors (/s), turning (rad/s) | 0.38, 0.55 | 0.18, 0.44 | 0.17, 0.27 |
+| lap: turning, motors | 2.78, 0.76 | 2.10, 0.74 | 2.59, 0.62 |
+| lap time, slowest lap (s) | 13.4, 24.3 | 14.6, 19.6 | 11.8, 15.8 |
+| acro: roll, pitch, yaw (deg/s) | 17.2, 28.0, 1.21 | 10.4, 24.9, 1.32 | 6.2, 22.1, 1.09 |
+
+What held the runs back was the critic, not the two tasks: the specialists, with the same shared critic, hold and hang as the joint policy does, and acro alone turns out worse in yaw. All the reward tuning before was done
+on a critic that was one output of the policy's own 96-unit network. (So the earlier verdicts on reward weights may not carry over to this one.)
+Open: a second seed; which part of the critic does it; the wide misses (training simulator, worst tenth 1.31 to ZI1's 1.03); 5 of 480 laps still hang at the start there; the elevons step 30 % more in acro than ZI1's.
+
