@@ -262,10 +262,14 @@ static void ts_sample(Tailsitter *env) {
     d->servo_tau = exp(f * ts_unif(env, log(0.012 / 0.06), 0.0));
     env->nde = (int)lround(f * ts_unif(env, 0.0, 0.018) / sim_dt);
 #ifdef TS_DR_COMPUTE
+#ifndef TS_COMPUTE_LO
+#define TS_COMPUTE_LO 0.005
+#define TS_COMPUTE_HI 0.009
+#endif
     // the network's own time: on the FC its work is spread over the PID loops and all four outputs leave 5.9 ms after the inputs
     // were read (rnn_policy.c's units, joint_unit_us.txt), the gyro's filter before that: 5-9 ms, not 0
     {
-        const int late = (int)lround(f * ts_unif(env, 0.005, 0.009) / sim_dt);
+        const int late = (int)lround(f * ts_unif(env, TS_COMPUTE_LO, TS_COMPUTE_HI) / sim_dt);
         env->nde += late; env->nd += late;
         if (env->nd > TS_DELAY_MAX - 1) env->nd = TS_DELAY_MAX - 1;
     }
