@@ -125,3 +125,22 @@ What held the runs back was the critic, not the two tasks: the specialists, with
 on a critic that was one output of the policy's own 96-unit network. (So the earlier verdicts on reward weights may not carry over to this one.)
 Open: a second seed; which part of the critic does it; the wide misses (training simulator, worst tenth 1.31 to ZI1's 1.03); 5 of 480 laps still hang at the start there; the elevons step 30 % more in acro than ZI1's.
 
+
+## The elevons' recoil (01-01, after ZL1's first flight)
+
+ZL1 flew well (acro, two returns home), but its elevons chatter: 9-13 deg rms at 18-20 Hz in acro, 10 deg at 15 Hz hovering; in the training simulator 1-2 deg, on no airframe as on the plane. What the simulator
+lacks is the body's recoil when the elevons speed up (`plant.h`, `TS_DR_RECOIL`). Fitted to acro and hover together it comes closest: misfit 2.0 (a flexible mount 6.0, neither 18.7), pitch 0.02-0.10 (mostly 0.02-0.05), roll
+0.001-0.03 rad/s per rad/s. The elevon's mass from the CAD gives 0.13 at 3.3 g: the same order, 2-6 times as much; not weighed. Trained with pitch 0-0.10, roll 0-0.03: ZL1 then chatters over 4 deg on 75 % of the airframes
+(25 % at the plane's 14-24 Hz), 9 % without. Traps: a first version made the body's rate follow the elevons' angle, not their rate (`x[13]`, `x[14]` are degrees); it fitted nearly as well and meant nothing.
+In acro the motors flip at half the policy's rate, in the simulator too: `PUF_TV` only acted on the waypoints. `PUF_TV_MAN` is the same cost in acro. New scores in `ev.py`: `acro_mot` (a motor's duty, moved per second), `acro_chat`
+(elevons together, deg rms faster than 0.1 s, median; `acro_chat90` the worst tenth). The evaluators now have the FC's delay and the recoil: older tables are not comparable. 240 laps on the new ones:
+
+| | crashed | lap (s) | miss, typical / worst tenth | hold (m) | roll, pitch, yaw | acro motors | acro chatter, median / worst tenth |
+|---|---|---|---|---|---|---|---|
+| ZL1 | 12 % | 14.7 | 0.42 / 1.33 | 0.48 | 47, 95, 5.1 | 21.0 | 11.1 / 18.4 |
+| ZI1 | 13 % | 14.8 | 0.37 / 0.98 | 0.68 | 51, 91, 5.7 | 12.8 | 7.6 / 14.5 |
+| fm4 | 13 % | 12.2 | 0.48 / 1.44 | 0.61 | 56, 90, 5.8 | 13.7 | 5.2 / 9.0 |
+
+| run | change | prediction | result |
+|---|---|---|---|
+| ZM1 | ZL1 with the recoil in training (`exe=puffer_rec`) and the motors' cost in acro (`PUF_TV_MAN=0.4`, the waypoints' own) | chatter 11 -> under 4 deg, motors 21 -> under 8; roll and pitch no worse than ZL1's on these airframes; yaw perhaps 10 % worse (it is steered by the motors); laps as ZL1's or a little slower | |

@@ -625,6 +625,7 @@ __device__ static void gate_priv(const Env *e, GateBufs b, int i, obs_t *o) {
     PV((p->k_roll - 1.0f) * 2.0f); PV((p->k_pitch - 1.0f) * 3.0f); PV((p->k_elev - 1.0f) * 10.0f);
     PV(p->n_da / 2.5e-6f); PV(p->l_p / 9e-5f); PV(p->m_q / 3e-5f); PV(p->m_al / 1.2e-5f);
     PV(p->side_k - 1.0f); PV(p->cn_beta / 1.2e-5f); PV(p->cl_beta / 1.5e-4f);
+    PV(p->rec_q * 20.0f); PV(p->rec_r * 60.0f);      // (TS_DR_RECOIL; 0 without)
     #undef PV
     #undef PB
     while (j < PRIV_COLS) o[j++] = 0.0f;

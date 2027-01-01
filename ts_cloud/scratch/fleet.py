@@ -60,7 +60,7 @@ def step(n):
         run(["rsync", "-az", "-e", rs, f"root@{h}:/root/out/", D + "/"], 300)      # (the last run's end, before its results wait for the build)
         state[n] = "setting up"; r = run(["rsync", "-az", "--exclude", ".git", "--exclude", "ts_logs", "--exclude", "__pycache__", "--exclude", "*.gif", "--exclude", "*.mp4", "-e", rs, R + "/", f"root@{h}:/root/PufferLib5/"], 900)
         if r.returncode: state[n] = "no contact"; os.remove(f"{F}/{n}.ssh"); return
-        r = ssh("bash /root/PufferLib5/ts_cloud/scratch/setup.sh; ls -la /root/PufferLib5/puffer_scratch /root/gate_fit /root/jc_fit && nvidia-smi --query-gpu=name --format=csv,noheader", 1500)
+        r = ssh("bash /root/PufferLib5/ts_cloud/scratch/setup.sh; ls -la /root/PufferLib5/puffer_rec /root/gate_fit /root/jc_fit && nvidia-smi --query-gpu=name --format=csv,noheader", 1500)
         open(f"{F}/{n}.setup", "w").write(r.stdout + r.stderr); note(f"{n}: setup {'ok' if r.returncode == 0 else 'FAILED'}: {r.stdout.strip().splitlines()[-1:]}")
         if r.returncode: state[n] = "setup failed"; time.sleep(120); return
         open(f"{F}/{n}.ready", "w").write("")

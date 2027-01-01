@@ -1,7 +1,7 @@
 // jF3 (or any 2-layer joint checkpoint) flying the acro task on the CPU plant: the rebuild's check
 // against the flight, before any GPU time.   gcc -O3 -march=native [-DTS_DR_FLIGHT] -Iocean/tailsitter
 //   ts_joint_cpu.c -o ts_joint_cpu -lm;  ts_joint_cpu POLICY.bin OUT.f32 [episodes] [dr] [cruise 0/1] [seconds]
-// OUT: per episode and 4 ms step: t, p q r (rad/s), sp p q r, elevon commands L R (deg), V, crashed
+// OUT: per episode and 4 ms step: t, p q r (rad/s), sp p q r, elevon commands L R (deg), V, crashed (with MOT=1 also the motors' duties R L)
 #include <stdio.h>
 #include "ts_core.h"
 #include "ts_manual.h"
@@ -84,6 +84,7 @@ int main(int c, char **v) {
             }
             float r[11] = {k * dt, e.x[10], e.x[11], e.x[12], M.sp[0], M.sp[1], M.sp[2], M.elf[0], M.elf[1], sqrt(ts_dot(e.x + 3, e.x + 3)), dead};
             fwrite(r, 4, 11, f);
+            if (getenv("MOT")) { float q[2] = {u[2], u[3]}; fwrite(q, 4, 2, f); }      // MOT=1: the motors' duties (R L) too
         }
     }
     fclose(f);

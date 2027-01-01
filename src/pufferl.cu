@@ -1677,6 +1677,7 @@ void train_impl(PuffeRL* pufferl, RolloutBuf* src_arg) {
             cost_from = getenv("TS_COST_FROM") ? atof(getenv("TS_COST_FROM")) : 1.0f,
             w_time = getenv("TS_W_TIME") ? atof(getenv("TS_W_TIME")) : 0.0f,
             man_rp = getenv("TS_MAN_RP") ? atof(getenv("TS_MAN_RP")) : 1.0f, hold = getenv("TS_HOLD") ? atof(getenv("TS_HOLD")) : 1.0f,
+            tv_man = getenv("PUF_TV_MAN") ? atof(getenv("PUF_TV_MAN")) : 0.0f,
             hold_dz = getenv("TS_HOLD_DZ") ? atof(getenv("TS_HOLD_DZ")) : 1.0f, tv = getenv("PUF_TV") ? atof(getenv("PUF_TV")) : 0.0f,
             man_ys = getenv("TS_MAN_YS") ? atof(getenv("TS_MAN_YS")) : 0.5f,
             man_ys_end = getenv("TS_MAN_YS_END") ? atof(getenv("TS_MAN_YS_END")) : man_ys,      // (the yaw pay sharpens as the gate narrows)
@@ -1686,7 +1687,7 @@ void train_impl(PuffeRL* pufferl, RolloutBuf* src_arg) {
         logstd_fill<<<1, 64, 0, train_stream>>>(dw_std->logstd.data, pufferl->next_logstd, n,
             powf(dz_end, fminf(1.0f, (float)(current_epoch + 1) / (0.6f * total_epochs))), w_dom, gate_floor,
             powf(cost_from, 1.0f - fminf(1.0f, (float)(current_epoch + 1) / (0.6f * total_epochs))), w_time, man_rp, hold, hold_dz,
-            tv * tv_mul, man_ys * powf(man_ys_end / man_ys, fminf(1.0f, (float)(current_epoch + 1) / (0.6f * total_epochs))), tv_el * tv_mul, hold_sharp, man_yw, hold_om, man_yl, (float)(2.0 * warm_steps / hypers->total_agents)      /* (two control steps to a policy step) */);
+            tv * tv_mul, man_ys * powf(man_ys_end / man_ys, fminf(1.0f, (float)(current_epoch + 1) / (0.6f * total_epochs))), tv_el * tv_mul, hold_sharp, man_yw, hold_om, man_yl, (float)(2.0 * warm_steps / hypers->total_agents)      /* (two control steps to a policy step) */, tv_man * tv_mul);
     }
 
     cudaStreamSynchronize(train_stream);

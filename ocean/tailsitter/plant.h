@@ -82,6 +82,10 @@ typedef struct {
     // power scales, yaw per differential elevon (N m / deg / (m/s)^2), roll / pitch rate moments (N m s /
     // (m/s)) and pitch stiffness (N m / rad / (m/s)^2) added to the lattice's -- 1, 1, 0, 0, 0, 0 nominal
     real k_roll, k_pitch, n_da, l_p, m_q, m_al;
+    // the elevons' recoil on the body (ts_core.h TS_DR_RECOIL; the 2027-01-01 log): when the elevons' rate changes the body's changes by
+    // rec_q (pitch, both elevons) and rec_r (roll, half their difference) times as much, the way their lift turns it (angular momentum:
+    // their mass behind the hinge and behind the CG over the body's inertia) -- 0, 0 nominal
+    real rec_q, rec_r;
 } TSPerturb;
 
 // The model with an episode's parameters applied
@@ -91,6 +95,7 @@ typedef struct {
     real wind[3], f_ext[3], m_ext[3];
     real side_k, cn_beta, cl_beta;
     real k_roll, k_pitch, n_da, l_p, m_q, m_al;
+    real rec_q, rec_r, el_v[2];      // (el_v: the elevons' rates now, deg/s, L R: a state, 0 at the episode's start)
 } TSPlant;
 
 // --- file ------------------------------------------------------------------------------
@@ -313,6 +318,7 @@ static void ts_plant_init(TSPlant *p, const TSModel *m, const TSPerturb *d) {
     p->side_k = d->side_k; p->cn_beta = d->cn_beta; p->cl_beta = d->cl_beta;
     p->k_roll = d->k_roll; p->k_pitch = d->k_pitch; p->n_da = d->n_da;
     p->l_p = d->l_p; p->m_q = d->m_q; p->m_al = d->m_al;
+    p->rec_q = d->rec_q; p->rec_r = d->rec_r; p->el_v[0] = p->el_v[1] = 0.0;
 }
 
 static void ts_perturb_nominal(const TSModel *m, TSPerturb *d) {
@@ -656,18 +662,23 @@ static void ts_accel(const TSPlant *p, const real *x, const real mt[2], real a[3
     ts_accel_post(p, x, mt, a, wd, L);
 }
 
+#define TS_EL_TAU 0.002      // an elevon's own speed builds up over this (s)
 // One TailsitterPhysics::updatePhysics: u = servo cmd (L,R deg), PWM (R,L) the ESC sees now.
 // ts_step in two halves around ts_accel: servos, ESC filter, pack and motor
 // torque; then the rpm and the rigid body
-static void ts_step_pre(const TSPlant *p, real *x, const real u[4], real dt, real mt[2], real pwmf[2]) {
+static void ts_step_pre(TSPlant *p, real *x, const real u[4], real dt, real mt[2], real pwmf[2]) {
     const TSModel *m = p->m;
     real emax = m->emax;
-    real pwm[2] = {ts_clip(u[2], 0, 1), ts_clip(u[3], 0, 1)};
+    real pwm[2] = {ts_clip(u[2], 0, 1), ts_clip(u[3], 0, 1)}, dv[2];
     for (int s = 0; s < 2; s++) {
         real cmd = ts_clip(u[s], -emax, emax);
-        real rate = ts_clip((cmd - x[13 + s]) / p->servo_tau, -p->servo_rate, p->servo_rate);
+        real rate = ts_clip((cmd - x[13 + s]) / p->servo_tau, -p->servo_rate, p->servo_rate), el0 = x[13 + s];
         x[13 + s] = ts_clip(x[13 + s] + rate * dt, -emax, emax);
+        dv[s] = ((x[13 + s] - el0) / dt - p->el_v[s]) * (1.0 - exp(-dt / TS_EL_TAU)); p->el_v[s] += dv[s];
     }
+    // the recoil (the lift of both elevons down pitches the nose down, a negative rate; of the left one alone, rolls to the right)
+    x[11] -= p->rec_q * (dv[0] + dv[1]) * (0.5 * TS_PI / 180.0);
+    x[10] += p->rec_r * (dv[0] - dv[1]) * (0.5 * TS_PI / 180.0);
     real e = 1.0 - exp(-dt * 2 * TS_PI * TS_PWM_LPF_HZ);
     pwmf[0] = x[17] + (pwm[0] - x[17]) * e;
     pwmf[1] = x[18] + (pwm[1] - x[18]) * e;
@@ -695,7 +706,7 @@ static void ts_step_post(const TSPlant *p, real *x, const real mt[2], const real
     x[17] = pwmf[0]; x[18] = pwmf[1];
 }
 
-static void ts_step(const TSPlant *p, real *x, const real u[4], real dt) {
+static void ts_step(TSPlant *p, real *x, const real u[4], real dt) {
     real mt[2], pwmf[2], a[3], wd[3];
     TSLoads L;
     ts_step_pre(p, x, u, dt, mt, pwmf);

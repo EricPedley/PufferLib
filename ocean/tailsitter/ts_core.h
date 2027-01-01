@@ -288,6 +288,12 @@ static void ts_sample(Tailsitter *env) {
     d->m_q = f * ts_unif(env, 0.0, 0.00006);
     d->m_al = f * ts_unif(env, -0.000025, 0.000005);
 #endif
+#ifdef TS_DR_RECOIL
+    // the elevons' recoil: without it no airframe here chatters as the plane does (elevons 10 deg rms, 20 Hz in acro, 15 Hz hovering);
+    // fitted to ZL1's flight: pitch 0.02-0.10, mostly 0.02-0.05, roll 0.001-0.03
+    d->rec_q = f * ts_unif(env, 0.0, 0.10);
+    d->rec_r = f * ts_unif(env, 0.0, 0.03);
+#endif
     real nf = env->obs_noise ? (f < env->noise_cap ? f : env->noise_cap) : 0.0;
     env->noise[0] = 0.05 * nf; env->noise[1] = 0.01 * nf; env->noise[2] = 0.02 * nf;
     env->noise[3] = 0.05 * nf; env->noise[4] = 200.0 * nf;

@@ -1439,11 +1439,11 @@ __device__ __forceinline__ float safe_continuous_mean(const precision_t* logits,
 static __device__ int g_std_schedule;
 // PUF_TV=w: the policy's mean action, not the noisy one, pays w for how far it moves in a step (in reward's units; the motors, on
 // the waypoints): straight in the loss, so without the exploration noise a cost of the reward's kind drowns in
-static __device__ float g_tv, g_tv_el;       // (PUF_TV_EL: the elevons')
+static __device__ float g_tv, g_tv_el, g_tv_man;       // (PUF_TV_EL: the elevons'; PUF_TV_MAN: the motors' in acro)
 #define PUF_TV_EPS 0.01f        // below it the cost is quadratic, above it linear
-__global__ void logstd_fill(precision_t* p, float v, int n, float dz_mul, float w_dom, float gate_floor, float cost_mul, float w_time, float man_rp, float hold, float hold_dz, float tv, float man_ys, float tv_el, float hold_sharp, float man_yw, float hold_om, float man_yl, float warm) {
+__global__ void logstd_fill(precision_t* p, float v, int n, float dz_mul, float w_dom, float gate_floor, float cost_mul, float w_time, float man_rp, float hold, float hold_dz, float tv, float man_ys, float tv_el, float hold_sharp, float man_yw, float hold_om, float man_yl, float warm, float tv_man) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x) p[i] = from_float(v);
-    if (blockIdx.x == 0 && threadIdx.x == 0) { g_tv = tv; g_tv_el = tv_el; }
+    if (blockIdx.x == 0 && threadIdx.x == 0) { g_tv = tv; g_tv_el = tv_el; g_tv_man = tv_man; }
 #ifdef TS_GATE
     if (blockIdx.x == 0 && threadIdx.x == 0) { g_ts_noise2 = 4.0f * expf(2.0f * v); g_ts_warm = warm; g_ts_wdz_mul = dz_mul; g_ts_w_dom = w_dom; g_ts_gate_floor = gate_floor; g_ts_cost_mul = cost_mul; g_ts_w_time = w_time; g_ts_man_rp = man_rp; g_ts_man_ys = man_ys; g_ts_hold_sharp = hold_sharp; g_ts_man_yw = man_yw; g_ts_man_yl = man_yl; g_ts_hold_om = hold_om; g_ts_hold = hold; g_ts_hold_dz = hold_dz; }
 #endif
@@ -1758,8 +1758,9 @@ __global__ void ppo_loss_compute(
                 }
 #endif
 #ifdef PUF_GAMMA2_COL
-                const float tv = h < 2 ? g_tv_el : g_tv;
-                if (tv > 0.0f && to_float(g.tv_obs[(size_t)nt * g.tv_obs_size + PUF_GAMMA2_COL]) > 0.5f) {
+                const bool wp = to_float(g.tv_obs[(size_t)nt * g.tv_obs_size + PUF_GAMMA2_COL]) > 0.5f;
+                const float tv = h < 2 ? (wp ? g_tv_el : 0.0f) : (wp ? g_tv : g_tv_man);
+                if (tv > 0.0f) {
                     const int t = nt % a.T_seq, w = a.A_total + 1;      // (a terminal at t: t is an episode's first)
                     float d = 0.0f;
                     if (t > 0 && to_float(g.terminals[nt]) == 0.0f) {

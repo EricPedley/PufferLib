@@ -21,10 +21,12 @@ def ev(ck, traj=None, laps=480, per=20, seed0=101, exe=X):
         return L, [float(x) for x in a.groups() + b.groups()]
 
     def acro(s):          # (each flight from its own seed: the same airframes and commands for any policy)
-        f = tempfile.mktemp(); subprocess.run(["nice", "-n", "15", B + ("/jc_fit" if exe == "gate_fit" else "/jc"), ck, f, "48", "1", "0", "10"], check=True, env={**os.environ, "SEED": str(s)})
-        d = np.fromfile(f, "f4").reshape(48, -1, 11); os.unlink(f)
+        f = tempfile.mktemp(); subprocess.run(["nice", "-n", "15", B + ("/jc_fit" if exe == "gate_fit" else "/jc"), ck, f, "48", "1", "0", "10"], check=True, env={**os.environ, "SEED": str(s), "MOT": "1"})
+        d = np.fromfile(f, "f4").reshape(48, -1, 13); os.unlink(f)
         ok = d[..., 10] < .5; e = np.degrees(np.abs(d[..., 1:4] - d[..., 4:7]))
-        return dict(acro_err=float(e[ok].mean()), acro_lost=float(1 - ok[:, -1].mean()), acro_roll=float(e[..., 0][ok].mean()), acro_pitch=float(e[..., 1][ok].mean()), acro_yaw=float(e[..., 2][ok].mean()))
+        # smoothness, the flights that last: how far a motor's duty moves in a second; the elevons together (deg rms, faster than 0.1 s: the chatter)
+        k = d[d[:, -1, 10] < .5][:, 250:]; p = (k[..., 7] + k[..., 8]) / 2; w = np.ones(25) / 25; fast = np.array([(x - np.convolve(x, w, "same"))[13:-13] for x in p])
+        return dict(acro_mot=float(np.abs(np.diff(k[..., 11:13], axis=1)).mean() * 250), acro_chat=float(np.median(fast.std(1))), acro_chat90=float(np.percentile(fast.std(1), 90)), acro_err=float(e[ok].mean()), acro_lost=float(1 - ok[:, -1].mean()), acro_roll=float(e[..., 0][ok].mean()), acro_pitch=float(e[..., 1][ok].mean()), acro_yaw=float(e[..., 2][ok].mean()))
     with ThreadPoolExecutor(J) as ex:
         FA = [ex.submit(acro, s) for s in range(1, 5)]; O = list(ex.map(lap, range(seed0, seed0 + laps // per))); A = [f.result() for f in FA]; A = {k: float(np.mean([a[k] for a in A])) for k in A[0]}
     L = np.array([x for l, _ in O for x in l]); h = np.array([x for _, x in O]); d, c, g, t = L.T; cg = g[c > 0]
