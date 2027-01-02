@@ -169,4 +169,8 @@ What it says: pay and cost only matter as a ratio. Yaw x3 at a cost of 0.4 is th
 
 Hangs at the start (`approach.py`, 240 laps with the approach / 240 from the start): ZL1 0 / 5, ZM1 13 / 6, ZM2 8 / 1. On RTH that is a plane waiting, not crashing; it was none for ZL1 and comes back with both of these.
 
-Next, if Eric agrees: the yaw's weight back at 5 and `PUF_TV_MAN=0.1`: by the scale above twice ZM2's pull on the yaw, and roll and pitch keep theirs.
+**A cheaper motor cost (Eric agreed).** The yaw's weight back at 5 and the cost a quarter: by the scale above twice ZM2's pull on the yaw, and roll and pitch keep theirs.
+
+| run | what | prediction | result |
+|---|---|---|---|
+| ZM3 | ZM1 with `PUF_TV_MAN=0.1` (0.4) | yaw 5-6 deg/s (ZL1 5.1, ZM2 6.7), motors 3-5 a second (21, 1.7), roll and pitch as ZM1's (44 / 82), chatter under 6 deg, laps as ZM1's; on the firmware acro within 2 deg/s of ZL1's 9.8. The hangs at the start: no reason for them to go (ZM1 13 of 240, ZM2 8, ZL1 0) | |
