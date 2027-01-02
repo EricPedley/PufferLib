@@ -155,5 +155,11 @@ How dear the motors' cost may be, from ZM1's checkpoints (it grows from 0.02 to 
 | 624M | 0.4 | 1.4 | 10.1 | 6.0 |
 | 1000M | 0.4 | 0.9 | 12.6 | 5.6 |
 
-Up to 0.13 the yaw stood still while the motors calmed to a fifth of ZL1's; from 0.24 on it pays. Next: `PUF_TV_MAN=0.1`, nothing else changed. (ZL1's yaw at 374M was 4.8 on the old evaluator, 4.2 at the end: some of the 6.6 is only youth.)
+Up to 0.13 the yaw stood still while the motors calmed to a fifth of ZL1's; from 0.24 on it pays. Next, either a cost of 0.1 or more pay for the yaw (ZM2, below). (ZL1's yaw at 374M was 4.8 on the old evaluator, 4.2 at the end: some of the 6.6 is only youth.)
 $0.083 with a machine that never started ($0.003) and 18 minutes of slow package downloads on the second.
+
+**More pay for the yaw instead of a cheaper motor cost (Eric's choice).** In acro the motors' mean follows the stick, so all their movement is yaw: pay against cost is the whole trade. Acro's advantages are brought to spread 1, the cost is not, so the weight has a ceiling: the yaw is 12 % of the advantage's variance (each part's GAE with a fitted critic, on ZM1's own flights with exploration noise), and a weight k times as large pulls k / sqrt(0.88 + 0.12 k^2) as hard: x2 1.6, x3 2.0, x6 2.4, never over 2.9; roll and pitch fall to 0.8, 0.66, 0.40. Scored that way, ZM1's own checkpoints at the old weight and 0.4 come out with the frozen motors best, as happened; at x2 to x6 the one at 499M (yaw 6.8, motors 2.5).
+
+| run | what | prediction | result |
+|---|---|---|---|
+| ZM2 | ZM1 with `TS_MAN_YW=15` (5 before) | yaw 12.6 -> 6.5-7.5 deg/s (ZL1 5.1), motors 2-4 a second, chatter as ZM1's; roll and pitch 5-10 % worse than ZM1's, laps the same. Risk: YK2a and YK3a (weights 10 and 16, one critic for both tasks) stuck at 15-20 deg/s of yaw: stop it if the yaw is over 15 at 250M | |
