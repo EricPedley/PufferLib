@@ -6,10 +6,11 @@ nvidia-smi --query-gpu=name --format=csv,noheader | grep -q 'RTX 50' && { echo '
 cd /root/PufferLib5; mkdir -p /root/out /root/ck local/lib
 if [ ! -f /root/deps_ok ]; then
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update -qq; apt-get install -y -qq python3 python3-pip clang ccache unzip curl rsync libomp-dev libgl1-mesa-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev >/dev/null 2>&1
-  pip3 install -q --no-cache-dir --no-deps nvidia-nccl-cu12 nvidia-cudnn-cu12 numpy 2>&1 | tail -1
+  date '+apt %T'; apt-get update -qq; date '+packages %T'; apt-get install -y -qq --no-install-recommends python3 python3-pip clang ccache unzip curl rsync libomp-dev libgl1-mesa-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev >/dev/null 2>&1
+  date '+pip %T'; pip3 install -q --no-cache-dir --no-deps nvidia-nccl-cu12 nvidia-cudnn-cu12 numpy 2>&1 | tail -1
   which clang rsync python3 && touch /root/deps_ok
 fi
+date '+build %T'
 NV=$(python3 -c "import nvidia.nccl, os; print(os.path.dirname(nvidia.nccl.__path__[0]))")
 ln -sf $NV/nccl/lib/libnccl.so.2 local/lib/libnccl.so; ln -sf $NV/cudnn/lib/libcudnn.so.9 local/lib/libcudnn.so
 { echo "export CPATH=$NV/nccl/include:$NV/cudnn/include"

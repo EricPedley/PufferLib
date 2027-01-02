@@ -162,4 +162,11 @@ $0.083 with a machine that never started ($0.003) and 18 minutes of slow package
 
 | run | what | prediction | result |
 |---|---|---|---|
-| ZM2 | ZM1 with `TS_MAN_YW=15` (5 before) | yaw 12.6 -> 6.5-7.5 deg/s (ZL1 5.1), motors 2-4 a second, chatter as ZM1's; roll and pitch 5-10 % worse than ZM1's, laps the same. Risk: YK2a and YK3a (weights 10 and 16, one critic for both tasks) stuck at 15-20 deg/s of yaw: stop it if the yaw is over 15 at 250M | |
+| ZM2 | ZM1 with `TS_MAN_YW=15` (5 before) | yaw 12.6 -> 6.5-7.5 deg/s (ZL1 5.1), motors 2-4 a second, chatter as ZM1's; roll and pitch 5-10 % worse than ZM1's, laps the same. Risk: YK2a and YK3a (weights 10 and 16, one critic for both tasks) stuck at 15-20 deg/s of yaw: stop it if the yaw is over 15 at 250M | yaw right: 12.6 -> 6.7 deg/s (ZL1 5.1). Motors 1.7 a second (a little under what I said), chatter 5.6 -> 4.6 (on the plane-like airframes 3.0 -> 2.3, hovering 1.3 -> 0.5). **Roll wrong**: 44 -> 59 deg/s (ZL1 47), a third worse, not 5-10 %; pitch 82 -> 91 (ZL1 95). Laps a little behind ZM1's: crashed 11 % (8), miss 0.38 / 1.03 (0.32 / 1.13), hold 0.42 (0.31), 15.7 s (14.3). A rough start: with the motors' cost still at a twentieth the motors slammed (at their stops 52 % of the time at 250M, KL 0.030 for 0.012, 52 % of the laps crashed), gone by 500M |
+| (firmware) | ZM2, 12 laps, 12 acro flights (24 tests) | | not one to flash over ZL1: acro 16.9 deg/s (ZL1 9.8 on the same flights, worse in 23 of 24 tests): roll 13.7 (6.2), pitch 35.5 (22.1), yaw 1.5 (1.1). The firmware's airframe has no recoil, so the calmer elevons do not show there. Laps close to ZL1's 24 (miss 0.73 / 1.26, hold 0.29 m, 12.1 s), but one of 12 never left the start (ZL1 0 of 24) |
+
+What it says: pay and cost only matter as a ratio. Yaw x3 at a cost of 0.4 is the trade of yaw x1 at about 0.2, but takes a third of the pull from roll and pitch to get there; raising all three axes together is, with the advantages normalised, the same thing as a cheaper cost. From ZM2's checkpoints the best yaw is again in the middle of the ramp (499M: 5.3 deg/s with 5.9 a second). $0.050: setup in 5 minutes for 18, with apt's `--no-install-recommends`.
+
+Hangs at the start (`approach.py`, 240 laps with the approach / 240 from the start): ZL1 0 / 5, ZM1 13 / 6, ZM2 8 / 1. On RTH that is a plane waiting, not crashing; it was none for ZL1 and comes back with both of these.
+
+Next, if Eric agrees: the yaw's weight back at 5 and `PUF_TV_MAN=0.1`: by the scale above twice ZM2's pull on the yaw, and roll and pitch keep theirs.
