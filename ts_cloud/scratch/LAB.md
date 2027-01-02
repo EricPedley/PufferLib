@@ -143,4 +143,17 @@ In acro the motors flip at half the policy's rate, in the simulator too: `PUF_TV
 
 | run | change | prediction | result |
 |---|---|---|---|
-| ZM1 | ZL1 with the recoil in training (`exe=puffer_rec`) and the motors' cost in acro (`PUF_TV_MAN=0.4`, the waypoints' own) | chatter 11 -> under 4 deg, motors 21 -> under 8; roll and pitch no worse than ZL1's on these airframes; yaw perhaps 10 % worse (it is steered by the motors); laps as ZL1's or a little slower | |
+| ZM1 | ZL1 with the recoil in training (`exe=puffer_rec`) and the motors' cost in acro (`PUF_TV_MAN=0.4`, the waypoints' own) | chatter 11 -> under 4 deg, motors 21 -> under 8; roll and pitch no worse than ZL1's on these airframes; yaw perhaps 10 % worse (it is steered by the motors); laps as ZL1's or a little slower | chatter right, the motors' cost far too dear. Chatter 11.1 -> 5.6 deg (not under 4; on 16 airframes fitted to the plane 11.9 -> 3.0, hovering 4.8 -> 1.3), motors 21.0 -> 0.9 a second: all but frozen, and the yaw with them: 5.1 -> 12.6 deg/s, at every size of command. Roll 47 -> 44, pitch 95 -> 82. The laps better on every score: crashed 12 -> 8 %, miss 0.42 / 1.33 -> 0.32 / 1.13, hold 0.48 -> 0.31 m, 14.3 s (14.7). On airframes without recoil it chatters more than ZL1 (6.6, 4.9). Not flown on the firmware: not one to flash |
+
+How dear the motors' cost may be, from ZM1's checkpoints (it grows from 0.02 to 0.4 over the first 600M steps):
+
+| steps | the cost then | acro motors (/s) | yaw (deg/s) | chatter (deg) |
+|---|---|---|---|---|
+| 250M | 0.07 | 5.9 | 6.6 | 5.7 |
+| 374M | 0.13 | 4.2 | 6.6 | 5.7 |
+| 499M | 0.24 | 2.5 | 7.3 | 5.4 |
+| 624M | 0.4 | 1.4 | 10.1 | 6.0 |
+| 1000M | 0.4 | 0.9 | 12.6 | 5.6 |
+
+Up to 0.13 the yaw stood still while the motors calmed to a fifth of ZL1's; from 0.24 on it pays. Next: `PUF_TV_MAN=0.1`, nothing else changed. (ZL1's yaw at 374M was 4.8 on the old evaluator, 4.2 at the end: some of the 6.6 is only youth.)
+$0.083 with a machine that never started ($0.003) and 18 minutes of slow package downloads on the second.
